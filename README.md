@@ -20,7 +20,7 @@ A Slack workspace bot for archiving and oversight, built on [Bolt for JavaScript
 - A Slack app with Socket Mode turned on, and:
   - a bot token (`xoxb-`)
   - an app-level token (`xapp-`) with `connections:write`
-  - bot scopes including `reactions:write` (status reactions on audit reports) and the ones the modules already use
+  - bot scopes including `reactions:write` (status reactions on audit reports), `users:read.email` (the webhook relay's email mentions) and the ones the modules already use
   - a user token (`xoxp-`), used to delete the bot's join messages and to invite the bot into channels
 - Optional: a Google service account with read-only Drive access
 
@@ -161,6 +161,20 @@ curl -X POST -H 'Content-Type: application/json' \
 ```
 
 Payloads support `text`, `blocks`, `attachments`, `thread_ts`, `channel`, `username`, `icon_emoji`, `icon_url` and the other Slack webhook fields, and error responses (`no_service`, `channel_not_found`, `invalid_payload`, …) match Slack's. The bot must already be in the target channel. Messages posted through a webhook are also archived in the `messages` collection.
+
+### Mentioning people by email
+
+Senders usually know a member's email, not their Slack user ID. In `blocks` (and in the `blocks` of `attachments`), at any depth, put the email in a `user` element:
+
+```json
+{ "type": "user", "user_id": "alice@example.com" }
+```
+
+Before posting, the relay replaces every `user` element whose `user_id` is not a Slack ID (anything not matching `^[UW][A-Z0-9]+$`) with the member's real ID, found with `users.lookupByEmail`. This needs the `users:read.email` bot scope. Real IDs are left as they are, and the caller's payload is not modified. Only `user` elements are handled; `<@email>` inside `text` or `mrkdwn` is not.
+
+Fallback: the relay never sends an unresolved `user_id`, because Slack could reject the whole message (`invalid_blocks`). If the email is not found, or the lookup fails for any reason (rate limit, network, missing scope), the element becomes `{ "type": "text", "text": "<local part of the email>" }` (only `bold`, `italic`, `strike` and `code` styles are kept, since a text element rejects the others) and the message is still posted. A failed lookup is a degraded mention, not an error response, so the sender does not retry and post twice.
+
+Lookups are cached in memory: found IDs for 6 hours, "not found" for 10 minutes, failed lookups for 30 seconds. Emails are matched case-insensitively, and the same email is looked up once per payload, and once at a time across concurrent requests. At most 50 emails per payload may need a Slack API call (cached ones do not count); the rest become text. A failing lookup is logged as a warning with its reason code only, at most once a minute per reason. Emails and webhook paths are not logged.
 
 ## Scripts
 

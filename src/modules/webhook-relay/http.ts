@@ -3,6 +3,7 @@ import { ErrorCode, WebClient } from '@slack/web-api';
 import type { Collection, Document } from 'mongodb';
 import {
     buildPostArgs,
+    IncomingPayload,
     isResponse,
     mapSlackError,
     MAX_BODY_BYTES,
@@ -18,6 +19,7 @@ import {
     verifySecret,
     WebhookResponse,
 } from './core';
+import { MentionResolver, MentionResolverOptions } from './mentions';
 import { WebhookStore } from './store';
 
 type RouteRequest = IncomingMessage & { params?: Record<string, string | string[] | undefined> };
@@ -28,6 +30,7 @@ const NAME_TTL_MS = 5 * 60 * 1000;
 
 export class WebhookHttpHandler {
     private nameCache = new Map<string, { name?: string; at: number }>();
+    private mentions: MentionResolver;
 
     constructor(
         private store: WebhookStore,
@@ -35,7 +38,23 @@ export class WebhookHttpHandler {
         private client: WebClient,
         private msgCollection: Collection<Document>,
         private logger: Logger = console,
-    ) { }
+        /** Overrides for the mention resolver (TTLs, clock); for tests. */
+        mentionOptions: Partial<MentionResolverOptions> = {},
+    ) {
+        this.mentions = new MentionResolver({
+            lookup: async (email) => {
+                try {
+                    return (await this.client.users.lookupByEmail({ email })).user?.id ?? null;
+                } catch (err: any) {
+                    if (err?.code === ErrorCode.PlatformError && err.data?.error === 'users_not_found') return null;
+                    throw err;
+                }
+            },
+            // Reasons only (e.g. `missing_scope`, `slack_webapi_rate_limited_error`): never the email.
+            onError: (reason) => this.logger.warn(`Mention lookup failed: ${reason}`),
+            ...mentionOptions,
+        });
+    }
 
     /**
      * Route a raw request. The path is matched with a plain regex and never URL-decoded, so a
@@ -98,7 +117,7 @@ export class WebhookHttpHandler {
             return channel;
         }
 
-        const args = buildPostArgs(webhook, payload, channel);
+        const args = buildPostArgs(webhook, await this.resolveMentions(payload), channel);
         if (isResponse(args)) return args;
 
         let posted;
@@ -131,6 +150,15 @@ export class WebhookHttpHandler {
             }).catch((err) => this.logger.error('Failed to archive webhook message', err));
         }
         return OK;
+    }
+
+    /** Replace email `user` elements in blocks and attachments; the caller's payload is not modified. */
+    private async resolveMentions(payload: IncomingPayload): Promise<IncomingPayload> {
+        const [blocks, attachments] = await Promise.all([
+            this.mentions.resolve(payload.blocks),
+            this.mentions.resolve(payload.attachments),
+        ]);
+        return { ...payload, blocks, attachments };
     }
 
     /** Names of the given channel IDs. Successful lookups are cached; failures are not. */
