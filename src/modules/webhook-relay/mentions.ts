@@ -17,6 +17,8 @@ export type MentionResolverOptions = {
     /** How long a failed lookup (rate limit, network, missing scope) stays cached as text, so a
      *  struggling Slack API is not hammered. Default 30 seconds. */
     errorTtlMs?: number;
+    /** Max distinct emails looked up per payload; the rest fall back to text. Default 50. */
+    maxLookups?: number;
     /** Max lookups running at once for one payload. Default 5. */
     concurrency?: number;
     now?: () => number;
@@ -39,6 +41,8 @@ export class MentionResolver {
     private notFoundTtlMs: number;
     private errorTtlMs: number;
     private concurrency: number;
+    private maxLookups: number;
+    private inflight = new Map<string, Promise<string | null>>();
     private now: () => number;
 
     constructor(private options: MentionResolverOptions) {
@@ -46,6 +50,7 @@ export class MentionResolver {
         this.notFoundTtlMs = options.notFoundTtlMs ?? 10 * 60 * 1000;
         this.errorTtlMs = options.errorTtlMs ?? 30 * 1000;
         this.concurrency = Math.max(1, options.concurrency ?? 5);
+        this.maxLookups = Math.max(0, options.maxLookups ?? 50);
         this.now = options.now ?? Date.now;
     }
 
@@ -60,21 +65,32 @@ export class MentionResolver {
         if (keys.size === 0) return value;
 
         const ids = new Map<string, string | null>();
-        const queue = [...keys];
+        // Past the cap, emails are not looked up (they become text), so one request cannot fan out.
+        const queue = [...keys].filter((k) => k.includes('@')).slice(0, this.maxLookups);
         const worker = async () => {
             for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
                 ids.set(key, await this.lookup(key));
             }
         };
-        await Promise.all(Array.from({ length: Math.min(this.concurrency, queue.length) }, worker));
+        const total = queue.length;
+        await Promise.all(Array.from({ length: Math.min(this.concurrency, total) }, worker));
 
         return rewrite(value, ids) as T;
     }
 
-    private async lookup(key: string): Promise<string | null> {
-        if (!key.includes('@')) return null; // not an email: nothing to look up
+    private lookup(key: string): Promise<string | null> {
         const cached = this.cache.get(key);
-        if (cached && cached.expires > this.now()) return cached.id;
+        if (cached && cached.expires > this.now()) return Promise.resolve(cached.id);
+        // Concurrent payloads share one lookup per email.
+        let pending = this.inflight.get(key);
+        if (!pending) {
+            pending = this.fetch(key).finally(() => this.inflight.delete(key));
+            this.inflight.set(key, pending);
+        }
+        return pending;
+    }
+
+    private async fetch(key: string): Promise<string | null> {
 
         let id: string | null;
         let ttl: number;
@@ -138,16 +154,28 @@ function fallbackText(userId: string): string {
     return text || 'unknown user';
 }
 
+const TEXT_STYLE_KEYS = ['bold', 'italic', 'strike', 'code'];
+
+function textStyle(style: unknown): Record<string, boolean> | undefined {
+    if (typeof style !== 'object' || style === null) return undefined;
+    const out: Record<string, boolean> = {};
+    for (const k of TEXT_STYLE_KEYS) if (typeof (style as any)[k] === 'boolean') out[k] = (style as any)[k];
+    return Object.keys(out).length ? out : undefined;
+}
+
 function rewrite(node: unknown, ids: Map<string, string | null>): unknown {
     if (Array.isArray(node)) return node.map((n) => rewrite(n, ids));
     if (typeof node !== 'object' || node === null) return node;
 
     if (needsResolving(node)) {
-        const id = ids.get(normalize(node.user_id));
-        const { user_id, type, ...rest } = node as Record<string, unknown>;
-        return id
-            ? { ...node, user_id: id }
-            : { ...rest, type: 'text', text: fallbackText(node.user_id) };
+        const id = ids.get(normalize(node.user_id)) ?? null;
+        if (id) return { ...node, user_id: id };
+        // Built from scratch: a user element's style allows keys (highlight, unlink, ...) that a
+        // text element rejects.
+        const text: Record<string, unknown> = { type: 'text', text: fallbackText(node.user_id) };
+        const style = textStyle((node as any).style);
+        if (style) text.style = style;
+        return text;
     }
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(node)) out[k] = rewrite(v, ids);

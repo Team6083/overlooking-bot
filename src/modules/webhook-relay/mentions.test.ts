@@ -117,3 +117,46 @@ test('walks attachments blocks too', async () => {
     const out: any = await resolver.resolve(attachments);
     assert.equal(inner(out[0].blocks)[0].user_id, 'U1');
 });
+
+test('fallback text keeps only the style keys a text element accepts', async () => {
+    const { resolver } = setup();
+    const out = inner(await resolver.resolve(section(
+        { type: 'user', user_id: 'a@x.com', style: { bold: true, highlight: true, unlink: true } },
+        { type: 'user', user_id: 'b@x.com', style: { highlight: true } },
+    )));
+    assert.deepEqual(out[0], { type: 'text', text: 'a', style: { bold: true } });
+    assert.deepEqual(out[1], { type: 'text', text: 'b' });
+});
+
+test('caps distinct lookups per payload; the rest become text', async () => {
+    const calls: string[] = [];
+    const resolver = new MentionResolver({
+        lookup: async (e) => { calls.push(e); return 'U1'; },
+        maxLookups: 2,
+    });
+    const out = inner(await resolver.resolve(section(
+        { type: 'user', user_id: 'a@x.com' },
+        { type: 'user', user_id: 'b@x.com' },
+        { type: 'user', user_id: 'c@x.com' },
+    )));
+    assert.equal(calls.length, 2);
+    assert.equal(out[0].type, 'user');
+    assert.deepEqual(out[2], { type: 'text', text: 'c' });
+});
+
+test('concurrent resolves share one in-flight lookup', async () => {
+    const calls: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const resolver = new MentionResolver({
+        lookup: async (e) => { calls.push(e); await gate; return 'U1'; },
+    });
+    const b = section({ type: 'user', user_id: 'a@x.com' });
+    const p1 = resolver.resolve(b);
+    const p2 = resolver.resolve(b);
+    release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(calls.length, 1);
+    assert.equal(inner(r1)[0].user_id, 'U1');
+    assert.equal(inner(r2)[0].user_id, 'U1');
+});
