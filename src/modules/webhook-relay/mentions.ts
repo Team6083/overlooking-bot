@@ -22,7 +22,10 @@ export type MentionResolverOptions = {
     /** Max lookups running at once for one payload. Default 5. */
     concurrency?: number;
     now?: () => number;
-    /** Called with a short reason when a lookup fails. Never receives the email. */
+    /** Minimum time between two `onError` calls with the same reason. Default 1 minute. */
+    errorLogIntervalMs?: number;
+    /** Called with a short reason when a lookup fails, at most once per interval per reason.
+     *  Never receives the email. */
     onError?: (reason: string) => void;
 };
 
@@ -42,6 +45,8 @@ export class MentionResolver {
     private errorTtlMs: number;
     private concurrency: number;
     private maxLookups: number;
+    private errorLogIntervalMs: number;
+    private lastErrorLog = new Map<string, number>();
     private inflight = new Map<string, Promise<string | null>>();
     private now: () => number;
 
@@ -50,6 +55,7 @@ export class MentionResolver {
         this.notFoundTtlMs = options.notFoundTtlMs ?? 10 * 60 * 1000;
         this.errorTtlMs = options.errorTtlMs ?? 30 * 1000;
         this.concurrency = Math.max(1, options.concurrency ?? 5);
+        this.errorLogIntervalMs = options.errorLogIntervalMs ?? 60 * 1000;
         this.maxLookups = Math.max(0, options.maxLookups ?? 50);
         this.now = options.now ?? Date.now;
     }
@@ -65,17 +71,31 @@ export class MentionResolver {
         if (keys.size === 0) return value;
 
         const ids = new Map<string, string | null>();
-        // Past the cap, emails are not looked up (they become text), so one request cannot fan out.
-        const queue = [...keys].filter((k) => k.includes('@')).slice(0, this.maxLookups);
+        // The cap counts only emails that need a new API call (not cache hits or lookups already
+        // in flight). Past it, emails are not looked up (they become text), so one request cannot fan out.
+        const queue: string[] = [];
+        let apiCalls = 0;
+        for (const key of keys) {
+            if (!key.includes('@')) continue;
+            if (!this.isFree(key)) {
+                if (apiCalls >= this.maxLookups) continue;
+                apiCalls++;
+            }
+            queue.push(key);
+        }
         const worker = async () => {
             for (let key = queue.shift(); key !== undefined; key = queue.shift()) {
                 ids.set(key, await this.lookup(key));
             }
         };
-        const total = queue.length;
-        await Promise.all(Array.from({ length: Math.min(this.concurrency, total) }, worker));
+        await Promise.all(Array.from({ length: Math.min(this.concurrency, queue.length) }, worker));
 
         return rewrite(value, ids) as T;
+    }
+
+    private isFree(key: string): boolean {
+        const cached = this.cache.get(key);
+        return (cached !== undefined && cached.expires > this.now()) || this.inflight.has(key);
     }
 
     private lookup(key: string): Promise<string | null> {
@@ -91,7 +111,6 @@ export class MentionResolver {
     }
 
     private async fetch(key: string): Promise<string | null> {
-
         let id: string | null;
         let ttl: number;
         try {
@@ -100,12 +119,21 @@ export class MentionResolver {
             if (id !== null && !isSlackUserId(id)) id = null;
             ttl = id ? this.ttlMs : this.notFoundTtlMs;
         } catch (err: any) {
-            this.options.onError?.(String(err?.code ?? err?.data?.error ?? err?.message ?? 'unknown'));
+            this.reportError(String(err?.code ?? err?.data?.error ?? err?.message ?? 'unknown'));
             id = null;
             ttl = this.errorTtlMs;
         }
         this.remember(key, { id, expires: this.now() + ttl });
         return id;
+    }
+
+    /** Passes a reason to `onError` at most once per interval, so a persistent failure cannot flood the log. */
+    private reportError(reason: string) {
+        const now = this.now();
+        const last = this.lastErrorLog.get(reason);
+        if (last !== undefined && now - last < this.errorLogIntervalMs) return;
+        this.lastErrorLog.set(reason, now);
+        this.options.onError?.(reason);
     }
 
     private remember(key: string, entry: Entry) {

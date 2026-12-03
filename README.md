@@ -174,7 +174,7 @@ Before posting, the relay replaces every `user` element whose `user_id` is not a
 
 Fallback: the relay never sends an unresolved `user_id`, because Slack could reject the whole message (`invalid_blocks`). If the email is not found, or the lookup fails for any reason (rate limit, network, missing scope), the element becomes `{ "type": "text", "text": "<local part of the email>" }` (only `bold`, `italic`, `strike` and `code` styles are kept, since a text element rejects the others) and the message is still posted. A failed lookup is a degraded mention, not an error response, so the sender does not retry and post twice.
 
-Lookups are cached in memory: found IDs for 6 hours, "not found" for 10 minutes, failed lookups for 30 seconds. Emails are matched case-insensitively, and the same email is looked up once per payload, and once at a time across concurrent requests. At most 50 distinct emails are looked up per payload; the rest become text. Emails and webhook paths are not logged.
+Lookups are cached in memory: found IDs for 6 hours, "not found" for 10 minutes, failed lookups for 30 seconds. Emails are matched case-insensitively, and the same email is looked up once per payload, and once at a time across concurrent requests. At most 50 emails per payload may need a Slack API call (cached ones do not count); the rest become text. A failing lookup is logged as a warning with its reason code only, at most once a minute per reason. Emails and webhook paths are not logged.
 
 ## Scripts
 

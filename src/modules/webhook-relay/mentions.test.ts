@@ -160,3 +160,42 @@ test('concurrent resolves share one in-flight lookup', async () => {
     assert.equal(inner(r1)[0].user_id, 'U1');
     assert.equal(inner(r2)[0].user_id, 'U1');
 });
+
+test('the cap does not count cache hits', async () => {
+    const calls: string[] = [];
+    const resolver = new MentionResolver({
+        lookup: async (e) => { calls.push(e); return 'U1'; },
+        maxLookups: 2,
+    });
+    const three = ['a', 'b', 'c'].map((n) => ({ type: 'user', user_id: `${n}@x.com` }));
+    await resolver.resolve(section(three[0], three[1])); // warm the cache
+    const out = inner(await resolver.resolve(section(...three, { type: 'user', user_id: 'd@x.com' }, { type: 'user', user_id: 'e@x.com' }, { type: 'user', user_id: 'f@x.com' })));
+    // a, b cached (free); c, d use the cap; e, f are over it.
+    assert.deepEqual(calls, ['a@x.com', 'b@x.com', 'c@x.com', 'd@x.com']);
+    assert.deepEqual(out.map((e: any) => e.type), ['user', 'user', 'user', 'user', 'text', 'text']);
+});
+
+test('failure reports are throttled per reason', async () => {
+    const reasons: string[] = [];
+    const clock = { t: 0 };
+    let code = 'missing_scope';
+    const resolver = new MentionResolver({
+        lookup: async () => { throw Object.assign(new Error('x'), { code }); },
+        errorTtlMs: 1,
+        errorLogIntervalMs: 1000,
+        onError: (r) => reasons.push(r),
+        now: () => clock.t,
+    });
+    const b = (n: string) => section({ type: 'user', user_id: `${n}@x.com` });
+    await resolver.resolve(b('a'));
+    clock.t += 10;
+    await resolver.resolve(b('b'));
+    assert.deepEqual(reasons, ['missing_scope']);
+    code = 'other';
+    await resolver.resolve(b('c'));
+    assert.deepEqual(reasons, ['missing_scope', 'other']);
+    clock.t += 1000;
+    code = 'missing_scope';
+    await resolver.resolve(b('d'));
+    assert.deepEqual(reasons, ['missing_scope', 'other', 'missing_scope']);
+});

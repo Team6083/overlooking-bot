@@ -19,7 +19,7 @@ import {
     verifySecret,
     WebhookResponse,
 } from './core';
-import { MentionResolver } from './mentions';
+import { MentionResolver, MentionResolverOptions } from './mentions';
 import { WebhookStore } from './store';
 
 type RouteRequest = IncomingMessage & { params?: Record<string, string | string[] | undefined> };
@@ -38,6 +38,8 @@ export class WebhookHttpHandler {
         private client: WebClient,
         private msgCollection: Collection<Document>,
         private logger: Logger = console,
+        /** Overrides for the mention resolver (TTLs, clock); for tests. */
+        mentionOptions: Partial<MentionResolverOptions> = {},
     ) {
         this.mentions = new MentionResolver({
             lookup: async (email) => {
@@ -50,6 +52,7 @@ export class WebhookHttpHandler {
             },
             // Reasons only (e.g. `missing_scope`, `slack_webapi_rate_limited_error`): never the email.
             onError: (reason) => this.logger.warn(`Mention lookup failed: ${reason}`),
+            ...mentionOptions,
         });
     }
 
