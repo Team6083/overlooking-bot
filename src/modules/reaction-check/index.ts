@@ -66,7 +66,7 @@ export class ReactionCheckModule {
 
         const users = await this.getUsers();
         const mentions = parseMentions(message);
-        const { expected, failedGroups } = await getExpectedUsers(client, channel, mentions, logger);
+        const { expected, failedGroups, skippedGroups } = await getExpectedUsers(client, channel, mentions, logger);
 
         const targets = users
             .flatMap(({ id }) => (id ? [id] : []))
@@ -74,7 +74,7 @@ export class ReactionCheckModule {
         const reacted = new Set(message.reactions?.flatMap((r) => r.users ?? []));
         const missing = targets.filter((id) => !reacted.has(id));
 
-        const blocks: KnownBlock[] = [section(`*檢查對象：*${describeScope(mentions)}`)];
+        const blocks: KnownBlock[] = [section(`*檢查對象：*${describeScope(mentions, skippedGroups)}`)];
         if (failedGroups.length > 0) {
             const names = failedGroups.map((id) => `<!subteam^${id}>`).join(', ');
             blocks.push(section(`⚠️ 無法取得群組成員，以下結果不包含：${names}`));
@@ -106,9 +106,10 @@ async function fetchMessage(client: WebClient, channel: string, ts: string, thre
 /** The users the message is addressed to; `expected` is undefined when it mentions nobody. */
 async function getExpectedUsers(
     client: WebClient, channel: string, mentions: Mentions, logger: App['logger'],
-): Promise<{ expected?: Set<string>; failedGroups: string[] }> {
+): Promise<{ expected?: Set<string>; failedGroups: string[]; skippedGroups: number }> {
     const failedGroups: string[] = [];
-    if (!hasMentions(mentions)) return { failedGroups };
+    let skippedGroups = 0;
+    if (!hasMentions(mentions)) return { failedGroups, skippedGroups };
 
     const expected = new Set(mentions.users);
     if (mentions.broadcast) {
@@ -123,21 +124,27 @@ async function getExpectedUsers(
         try {
             const res = await client.usergroups.users.list({ usergroup });
             res.users?.forEach((id) => expected.add(id));
-        } catch (err) {
+        } catch (err: any) {
+            // usergroups:read is optional: without it, user groups are left out of the check.
+            if (err?.data?.error === 'missing_scope') {
+                skippedGroups++;
+                return;
+            }
             logger.error(`Failed to list members of user group ${usergroup}`, err);
             failedGroups.push(usergroup);
         }
     }));
-    return { expected, failedGroups };
+    return { expected, failedGroups, skippedGroups };
 }
 
-function describeScope(mentions: Mentions): string {
+function describeScope(mentions: Mentions, skippedGroups: number): string {
     if (!hasMentions(mentions)) return '所有成員（訊息沒有 mention 任何人）';
     const parts: string[] = [];
     if (mentions.broadcast) parts.push('頻道所有成員');
-    if (mentions.userGroups.size > 0) parts.push(`${mentions.userGroups.size} 個被 mention 的群組`);
+    const groups = mentions.userGroups.size - skippedGroups;
+    if (groups > 0) parts.push(`${groups} 個被 mention 的群組`);
     if (mentions.users.size > 0) parts.push('被 mention 的人');
-    return parts.join('、');
+    return parts.join('、') || '無（不檢查使用者群組）';
 }
 
 function section(text: string): KnownBlock {

@@ -30,7 +30,7 @@ test('mentionChunks respects the length limit', () => {
 });
 
 /** Runs the shortcut on `message` in a workspace of U1-U5 (U5 ignored) and returns the final modal's text. */
-async function run(message: any, opts: { groupFails?: boolean; threadTs?: string } = {}) {
+async function run(message: any, opts: { groupError?: string; threadTs?: string } = {}) {
     let handler: any;
     const calls: string[] = [];
     let view: any;
@@ -48,7 +48,7 @@ async function run(message: any, opts: { groupFails?: boolean; threadTs?: string
                 : { members: ['U1', 'U5'], response_metadata: { next_cursor: 'next' } },
         },
         usergroups: { users: { list: async () => {
-            if (opts.groupFails) throw new Error('missing_scope');
+            if (opts.groupError) throw Object.assign(new Error('x'), { data: { error: opts.groupError } });
             return { users: ['U2', 'U3'] };
         } } },
     };
@@ -79,10 +79,21 @@ test('user group and user mentions are combined', async () => {
 });
 
 test('a failing user group is reported and does not widen the check', async () => {
-    const { text, listed } = await run({ text: '<!subteam^S1>' }, { groupFails: true });
+    const { text, listed } = await run({ text: '<!subteam^S1>' }, { groupError: 'internal_error' });
     assert.deepEqual(listed, []);
     assert.match(text, /無法取得群組成員/);
     assert.doesNotMatch(text, /✅/);
+});
+
+test('user groups are skipped without a warning when the scope is missing', async () => {
+    const mixed = await run({ text: '<!subteam^S1> <@U1>' }, { groupError: 'missing_scope' });
+    assert.deepEqual(mixed.listed, ['U1']);
+    assert.doesNotMatch(mixed.text, /⚠️|群組/);
+
+    const only = await run({ text: '<!subteam^S1>' }, { groupError: 'missing_scope' });
+    assert.deepEqual(only.listed, []);
+    assert.match(only.text, /沒有需要檢查的成員/);
+    assert.doesNotMatch(only.text, /⚠️/);
 });
 
 test('everyone reacted', async () => {

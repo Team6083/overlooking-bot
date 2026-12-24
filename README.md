@@ -20,7 +20,7 @@ A Slack workspace bot for archiving and oversight, built on [Bolt for JavaScript
 - A Slack app with Socket Mode turned on, and:
   - a bot token (`xoxb-`)
   - an app-level token (`xapp-`) with `connections:write`
-  - bot scopes including `reactions:write` (status reactions on audit reports), `users:read.email` (the webhook relay's email mentions), `usergroups:read` (user group mentions in the reaction check), `channels:read` / `groups:read` (channel members, for `@channel` in the reaction check) and the ones the modules already use
+  - bot scopes including `reactions:write` (status reactions on audit reports), `users:read.email` (the webhook relay's email mentions), optionally `usergroups:read` (user group mentions in the reaction check; skipped without it), `channels:read` / `groups:read` (channel members, for `@channel` in the reaction check) and the ones the modules already use
   - a user token (`xoxp-`), used to delete the bot's join messages and to invite the bot into channels
 - Optional: a Google service account with read-only Drive access
 
@@ -82,7 +82,7 @@ The message's mentions decide who is checked; several kinds are combined:
 | `@channel`, `@here`, `@everyone` | All members of the channel (Slack does not tell who was active for `@here`) |
 | Nobody | All workspace members |
 
-Bots, deactivated users and `REACTION_USER_IGN_LIST` are always left out, even when mentioned. Mentions inside attachments and message previews do not count. If a user group's members cannot be read (e.g. `usergroups:read` is missing), the modal says so.
+Bots, deactivated users and `REACTION_USER_IGN_LIST` are always left out, even when mentioned. Mentions inside attachments and message previews do not count. Without the `usergroups:read` scope, user groups are skipped; if reading a group fails for another reason, the modal says so.
 
 ### Google Drive compliance check
 
