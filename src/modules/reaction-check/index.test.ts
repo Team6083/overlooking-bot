@@ -35,7 +35,12 @@ async function run(message: any, opts: { groupError?: string; threadTs?: string 
     const calls: string[] = [];
     let view: any;
     const client = {
-        users: { list: async () => ({ members: ['U1', 'U2', 'U3', 'U4', 'U5'].map((id) => ({ id })).concat({ id: 'UBOT', is_bot: true } as any) }) },
+        users: { list: async ({ limit, cursor }: { limit: number; cursor?: string }) => {
+            assert.equal(limit, 200);
+            if (!cursor) return { members: [{ id: 'U1' }], response_metadata: { next_cursor: 'workspace-page-2' } };
+            assert.equal(cursor, 'workspace-page-2');
+            return { members: [{ id: 'U2' }, { id: 'U3' }, { id: 'U4' }, { id: 'U5' }, { id: 'UBOT', is_bot: true }] };
+        } },
         views: {
             open: async () => { calls.push('open'); return { view: { id: 'V1' } }; },
             update: async (a: any) => { assert.equal(a.view_id, 'V1'); view = a.view; },
@@ -68,6 +73,16 @@ test('no mention: checks everyone except ignored users and bots', async () => {
 
 test('user mentions: checks only those users', async () => {
     assert.deepEqual((await run({ text: '<@U1> <@U2>', reactions: [{ users: ['U1'] }] })).listed, ['U2']);
+});
+
+test('partial reaction identities leave only unseen targets unconfirmed', async () => {
+    const { text, listed } = await run({
+        text: '<@U1> <@U2> <@U3>',
+        reactions: [{ count: 2, users: ['U1'] }, { count: 1, users: ['U2'] }],
+    });
+    assert.deepEqual(listed, ['U3']);
+    assert.match(text, /無法確認以下 1 人/);
+    assert.doesNotMatch(text, /還沒按/);
 });
 
 test('broadcast: checks every page of channel members', async () => {

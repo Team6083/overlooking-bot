@@ -21,9 +21,14 @@ export class ReactionCheckModule {
             return this.userList;
         }
 
-        const users = (await this.app.client.users.list({}))
-            .members?.filter((v) => !v.is_invited_user && !v.is_app_user && !v.is_bot && !v.deleted && v.id !== 'USLACKBOT');
-        if (!users) throw new Error('users.list returned no members');
+        const users: Member[] = [];
+        let cursor: string | undefined;
+        do {
+            const page = await this.app.client.users.list({ limit: 200, cursor });
+            if (!page.members) throw new Error('users.list returned no members');
+            users.push(...page.members.filter((v) => !v.is_invited_user && !v.is_app_user && !v.is_bot && !v.deleted && v.id !== 'USLACKBOT'));
+            cursor = page.response_metadata?.next_cursor || undefined;
+        } while (cursor);
 
         this.userList = users;
         this.userListTS = Date.now();
@@ -72,7 +77,7 @@ export class ReactionCheckModule {
             .flatMap(({ id }) => (id ? [id] : []))
             .filter((id) => !this.ignoredUsers.has(id) && (!expected || expected.has(id)));
         const reacted = new Set(message.reactions?.flatMap((r) => r.users ?? []));
-        const missing = targets.filter((id) => !reacted.has(id));
+        const unconfirmed = targets.filter((id) => !reacted.has(id));
 
         const blocks: KnownBlock[] = [section(`*檢查對象：*${describeScope(mentions, skippedGroups)}`)];
         if (failedGroups.length > 0) {
@@ -83,11 +88,14 @@ export class ReactionCheckModule {
 
         if (targets.length === 0) {
             blocks.push(section('沒有需要檢查的成員。'));
-        } else if (missing.length === 0) {
+        } else if (unconfirmed.length === 0) {
             blocks.push(section(`✅ ${targets.length} 人都已按 reaction。`));
         } else {
-            blocks.push(section(`*${targets.length} 人中有 ${missing.length} 人還沒按 reaction：*`));
-            blocks.push(...mentionChunks(missing).map(section));
+            const partial = message.reactions?.some((r) => (r.count ?? 0) > (r.users?.length ?? 0));
+            blocks.push(section(partial
+                ? `Slack 只回傳部分反應者，無法確認以下 ${unconfirmed.length} 人是否已按 reaction：`
+                : `*${targets.length} 人中有 ${unconfirmed.length} 人還沒按 reaction：*`));
+            blocks.push(...mentionChunks(unconfirmed).map(section));
         }
         return blocks;
     }
