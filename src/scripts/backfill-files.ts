@@ -12,6 +12,40 @@ function required(name: string): string {
     return val;
 }
 
+type StoredMessage = { ts: string; channel: string; user?: string; bot_id?: string; files: SlackFile[] };
+
+export async function scanFiles(prefix: string, messages: AsyncIterable<StoredMessage> | Iterable<StoredMessage>) {
+    const seen = new Set<string>();
+    const withoutUrl = new Map<string, string>();
+    const todo: { file: SlackFile; filePath: string; label: string }[] = [];
+    const count = { ok: 0, missing: 0, size_mismatch: 0, no_url: 0 };
+
+    for await (const message of messages) {
+        for (const file of message.files) {
+            const filePath = filePathFor(prefix, message, file);
+            if (seen.has(filePath)) continue;
+
+            const state = await checkSavedFile(filePath, expectedSize(file));
+            const label = `${file.id} ${JSON.stringify(file.name ?? '')} (message ${message.ts} @ ${message.channel})`;
+            if (state !== 'ok' && !file.url_private_download) {
+                // A later message may contain a download URL for this path.
+                withoutUrl.set(filePath, `no_url ${label} mode=${file.mode ?? 'unknown'}`);
+                continue;
+            }
+            seen.add(filePath);
+            withoutUrl.delete(filePath);
+            count[state]++;
+            if (state !== 'ok') {
+                console.log(`${state} ${label} -> ${filePath}`);
+                todo.push({ file, filePath, label });
+            }
+        }
+    }
+    count.no_url = withoutUrl.size;
+    for (const line of withoutUrl.values()) console.log(line);
+    return { todo, count };
+}
+
 async function main() {
     const args = process.argv.slice(2);
     const unknown = args.find((a) => a !== '--download');
@@ -23,37 +57,13 @@ async function main() {
     const { client, collections } = await connectDb(required('DB_CONN_STRING'));
     try {
         const limit = createLimiter(MAX_CONCURRENT_DOWNLOADS);
-        const seen = new Set<string>();
-        const todo: { file: SlackFile; filePath: string; label: string }[] = [];
-        const count = { ok: 0, missing: 0, size_mismatch: 0, no_url: 0 };
-
-        const cursor = collections.messages.find(
+        const cursor = collections.messages.find<StoredMessage>(
             { 'files.0': { $exists: true } },
             { projection: { ts: 1, channel: 1, user: 1, bot_id: 1, files: 1 } },
         );
-        for await (const message of cursor) {
-            for (const file of message.files as SlackFile[]) {
-                const filePath = filePathFor(prefix, { user: message.user, bot_id: message.bot_id }, file);
-                if (seen.has(filePath)) continue;
-                seen.add(filePath);
-
-                const state = await checkSavedFile(filePath, expectedSize(file));
-                if (state === 'ok') {
-                    count.ok++;
-                    continue;
-                }
-                const label = `${file.id} ${JSON.stringify(file.name ?? '')} (message ${message.ts} @ ${message.channel})`;
-                if (!file.url_private_download) {
-                    count.no_url++;
-                    console.log(`no_url ${label} mode=${file.mode ?? 'unknown'}`);
-                    continue;
-                }
-                count[state]++;
-                console.log(`${state} ${label} -> ${filePath}`);
-                todo.push({ file, filePath, label });
-            }
-        }
-        console.log(`Checked ${seen.size} files: ok=${count.ok} missing=${count.missing} size_mismatch=${count.size_mismatch} no_url=${count.no_url}`);
+        const { todo, count } = await scanFiles(prefix, cursor);
+        const total = count.ok + count.missing + count.size_mismatch + count.no_url;
+        console.log(`Checked ${total} files: ok=${count.ok} missing=${count.missing} size_mismatch=${count.size_mismatch} no_url=${count.no_url}`);
 
         if (!download) {
             if (todo.length) console.log('Nothing was downloaded; add --download to fetch them.');
@@ -79,7 +89,9 @@ async function main() {
     }
 }
 
-main().catch((err) => {
-    console.error(err);
-    process.exit(1);
-});
+if (require.main === module) {
+    main().catch((err) => {
+        console.error(err);
+        process.exit(1);
+    });
+}
