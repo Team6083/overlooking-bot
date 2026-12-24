@@ -1,7 +1,6 @@
-import { App, ignoreSelf, KnownEventFromType, subtype } from "@slack/bolt";
-import { mkdir } from "fs/promises";
+import { App, ignoreSelf, KnownEventFromType, Logger, subtype } from "@slack/bolt";
 import { Collection } from "mongodb";
-import { downloadFileFromSlack } from "../../utils/slack";
+import { createLimiter, downloadFile, expectedSize, filePathFor, MAX_CONCURRENT_DOWNLOADS, SlackFile, tokenFor } from "./files";
 
 export type SlackStorageModuleOptions = {
     autoJoinChannels: boolean;
@@ -22,6 +21,29 @@ export class SlackStorageModule {
         private slackUserToken: string,
         private options: Partial<SlackStorageModuleOptions> = defaultOptions,
     ) { }
+
+    private limitDownload = createLimiter(MAX_CONCURRENT_DOWNLOADS);
+
+    /** Never throws, so one failed file does not affect the others in the message. */
+    private async saveFile(message: { channel: string; ts: string; user?: string; bot_id?: string }, file: SlackFile, logger: Logger) {
+        const label = `file ${file.id} of message ${message.ts} @ ${message.channel}`;
+        const url = file.url_private_download;
+        if (!url) {
+            logger.warn(`Skipped ${label}: no download URL (mode: ${file.mode ?? 'unknown'})`);
+            return;
+        }
+        try {
+            const filePath = filePathFor(this.fileSavePrefix, message, file);
+            await this.limitDownload(() => downloadFile(url, filePath, {
+                token: tokenFor(url, this.app.client.token),
+                expectedSize: expectedSize(file),
+                onRetry: (err, waitMs) => logger.warn(`Retrying ${label} in ${waitMs}ms: ${err.message}`),
+            }));
+            logger.debug(`Saved ${label} to ${filePath}`);
+        } catch (err) {
+            logger.error(`Failed to save ${label}:`, err);
+        }
+    }
 
     async init() {
         // process self channel join and apply ignore self
@@ -51,18 +73,10 @@ export class SlackStorageModule {
             await this.msgCollection.insertOne(message);
             logger.debug(`Got ${message.ts} @ ${message.channel}`);
 
-            if (message.subtype === 'file_share' && message.files && this.fileSavePrefix) {
-                await Promise.all(message.files.map(async (v) => {
-                    if (v.url_private_download) {
-                        const dirPath = `${this.fileSavePrefix}/${message.user}/${v.id}`;
-                        await mkdir(dirPath, { recursive: true });
-
-                        const filePath = `${dirPath}/${v.name}`;
-                        await downloadFileFromSlack(v.url_private_download, filePath, this.app.client.token);
-
-                        logger.debug(`Saving file ${v.permalink} to ${filePath}`);
-                    }
-                }));
+            // Any message can carry files, not only file_share (e.g. thread_broadcast, bot_message).
+            const files = 'files' in message ? message.files as SlackFile[] | undefined : undefined;
+            if (files?.length && this.fileSavePrefix) {
+                await Promise.all(files.map((file) => this.saveFile(message, file, logger)));
             }
         });
 

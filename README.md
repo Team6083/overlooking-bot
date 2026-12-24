@@ -34,6 +34,15 @@ npm start              # compiles TypeScript and runs dist/app.js
 
 Use `npm run build:watch` to recompile on change during development.
 
+### Finding files that were not saved
+
+```sh
+npx ts-node src/scripts/backfill-files.ts              # only lists missing or wrong-sized files
+npx ts-node src/scripts/backfill-files.ts --download   # downloads them again
+```
+
+This compares the files in the stored messages with `SLACK_FILE_SAVE_PREFIX`, so run it where that directory is mounted; in the Docker image, use `node dist/scripts/backfill-files.js`. Files deleted from Slack cannot be recovered. Only regular uploads are checked by size; for canvases, snippets and the like only their presence is.
+
 ### Docker
 
 ```sh
