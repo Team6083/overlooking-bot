@@ -8,7 +8,7 @@ A Slack workspace bot for archiving and oversight, built on [Bolt for JavaScript
 | --- | --- | --- |
 | **Slack Storage** | Saves every message, edit and deletion the bot can see to MongoDB, and downloads shared files to disk. It can invite the bot into newly created channels, and it deletes the bot's own "joined the channel" message. | Always on; auto-join via `AUTO_JOIN_CHANNELS` |
 | **App Home** | The bot's Home tab. Other modules add their own sections to it. | Always on |
-| **Reaction Check** | Message shortcut `reaction_check` that lists workspace members who have not reacted to that message. | `USE_REACTION_CHECK=true` |
+| **Reaction Check** | Message shortcut `reaction_check` that lists who has not reacted to that message, among the people it mentions (or all workspace members if it mentions nobody). | `USE_REACTION_CHECK=true` |
 | **Google Drive compliance check** | Finds Google Drive / Docs links in messages and checks their sharing settings (public or domain-wide) and location (an approved Shared Drive or folder). Sends the result to the poster as an ephemeral message, and optionally to an audit channel, where reports can be rechecked. | `USE_GOOGLE_DRIVE_CHECK=true` |
 | **Webhook relay** | A stand-in for Slack incoming webhooks: external systems POST Slack-webhook payloads to the bot, which posts them, so they do not use up app slots. Workspace owners create, edit, disable, rotate and delete webhooks from the App Home. | `USE_WEBHOOK_RELAY=true` |
 | **REST API** | Read-only API over the stored messages and Drive check records. | Setting `API_KEY` |
@@ -20,7 +20,7 @@ A Slack workspace bot for archiving and oversight, built on [Bolt for JavaScript
 - A Slack app with Socket Mode turned on, and:
   - a bot token (`xoxb-`)
   - an app-level token (`xapp-`) with `connections:write`
-  - bot scopes including `reactions:write` (status reactions on audit reports), `users:read.email` (the webhook relay's email mentions) and the ones the modules already use
+  - bot scopes including `reactions:write` (status reactions on audit reports), `users:read.email` (the webhook relay's email mentions), optionally `usergroups:read` (user group mentions in the reaction check; skipped without it), `channels:read` / `groups:read` (channel members, for `@channel` in the reaction check) and the ones the modules already use
   - a user token (`xoxp-`), used to delete the bot's join messages and to invite the bot into channels
 - Optional: a Google service account with read-only Drive access
 
@@ -72,6 +72,17 @@ All settings come from environment variables (a `.env` file is loaded). [`.env.e
 | --- | --- | --- |
 | `USE_REACTION_CHECK` | `false` | Turn the module on |
 | `REACTION_USER_IGN_LIST` | — | Comma-separated user IDs to leave out of the check |
+
+The message's mentions decide who is checked; several kinds are combined:
+
+| Message mentions | Who is checked |
+| --- | --- |
+| Users | Those users |
+| A user group | The group's members |
+| `@channel`, `@here`, `@everyone` | All members of the channel (Slack does not tell who was active for `@here`) |
+| Nobody | All workspace members |
+
+Bots, deactivated users and `REACTION_USER_IGN_LIST` are always left out, even when mentioned. Mentions inside attachments and message previews do not count. Without the `usergroups:read` scope, user groups are skipped; if reading a group fails for another reason, the modal says so.
 
 ### Google Drive compliance check
 
