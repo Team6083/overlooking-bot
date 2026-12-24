@@ -1,5 +1,7 @@
-import { App, ignoreSelf, KnownEventFromType, subtype } from "@slack/bolt";
+import { App } from "@slack/bolt";
+import type { KnownBlock, ModalView, WebClient } from "@slack/web-api";
 import { Member } from "@slack/web-api/dist/types/response/UsersListResponse";
+import { hasMentions, mentionChunks, Mentions, parseMentions } from "./core";
 
 export class ReactionCheckModule {
     constructor(
@@ -14,13 +16,14 @@ export class ReactionCheckModule {
 
     private ignoredUsers = new Set<string>();
 
-    private async getUsers(): Promise<Member[] | undefined> {
+    private async getUsers(): Promise<Member[]> {
         if (this.userListTS && this.userList && this.userListTS + 10 * 60 * 1000 >= Date.now()) {
             return this.userList;
         }
 
         const users = (await this.app.client.users.list({}))
             .members?.filter((v) => !v.is_invited_user && !v.is_app_user && !v.is_bot && !v.deleted && v.id !== 'USLACKBOT');
+        if (!users) throw new Error('users.list returned no members');
 
         this.userList = users;
         this.userListTS = Date.now();
@@ -32,69 +35,120 @@ export class ReactionCheckModule {
             // Acknowledge shortcut request
             await ack();
 
-            const { type } = payload;
-            if (type === 'message_action') {
-                const { channel, message } = payload;
+            if (payload.type !== 'message_action') return;
+            const { channel, message } = payload;
 
-                const res = await client.conversations.history({
-                    channel: channel.id,
-                    latest: message.ts,
-                    inclusive: true,
-                    include_all_metadata: true,
-                    limit: 1
-                });
+            // The trigger expires after 3 seconds, so open the modal before the slower lookups.
+            const opened = await client.views.open({
+                trigger_id: shortcut.trigger_id,
+                view: modal([section('檢查中…')]),
+            });
 
+            const viewId = opened.view?.id;
+            if (!viewId) throw new Error('views.open returned no view ID');
 
-                const users = await this.getUsers();
-                if (!users) {
-                    logger.error('Failed to get users');
-                    return;
-                }
-
-                if (res.messages?.length && res.messages?.length > 0) {
-                    const reactionSet = new Set<string>(
-                        res.messages[0].reactions?.flatMap(({ users }) => users ?? [])
-                    );
-
-                    const noReactUsers = users.filter((v) => v.id &&
-                        !reactionSet.has(v.id) && !this.ignoredUsers.has(v.id));
-
-                    await client.views.open({
-                        trigger_id: shortcut.trigger_id,
-                        view: {
-                            type: "modal",
-                            title: {
-                                type: "plain_text",
-                                text: "My App"
-                            },
-                            close: {
-                                type: "plain_text",
-                                text: "Close"
-                            },
-                            blocks: [
-                                {
-                                    type: "section",
-                                    text: {
-                                        type: "plain_text",
-                                        emoji: true,
-                                        text: "Following users didn't react:"
-                                    }
-                                },
-                                {
-                                    type: "divider"
-                                },
-                                {
-                                    "type": "section",
-                                    "text": {
-                                        "type": "mrkdwn",
-                                        "text": noReactUsers.map((v) => `<@${v.id}>`).join(','),
-                                    }
-                                }
-                            ]
-                        }
-                    });
-                }
+            let blocks: KnownBlock[];
+            try {
+                blocks = await this.check(client, channel.id, message.ts, message.thread_ts, logger);
+            } catch (err) {
+                logger.error('Reaction check failed', err);
+                blocks = [section('❗ 檢查失敗，請確認 bot 已加入這個頻道後再試一次。')];
             }
+            await client.views.update({ view_id: viewId, view: modal(blocks) });
         });
     }
+
+    private async check(
+        client: WebClient, channel: string, ts: string, threadTs: string | undefined, logger: App['logger'],
+    ): Promise<KnownBlock[]> {
+        const message = await fetchMessage(client, channel, ts, threadTs);
+        if (!message) throw new Error('message not found');
+
+        const users = await this.getUsers();
+        const mentions = parseMentions(message);
+        const { expected, failedGroups } = await getExpectedUsers(client, channel, mentions, logger);
+
+        const targets = users
+            .flatMap(({ id }) => (id ? [id] : []))
+            .filter((id) => !this.ignoredUsers.has(id) && (!expected || expected.has(id)));
+        const reacted = new Set(message.reactions?.flatMap((r) => r.users ?? []));
+        const missing = targets.filter((id) => !reacted.has(id));
+
+        const blocks: KnownBlock[] = [section(`*檢查對象：*${describeScope(mentions)}`)];
+        if (failedGroups.length > 0) {
+            const names = failedGroups.map((id) => `<!subteam^${id}>`).join(', ');
+            blocks.push(section(`⚠️ 無法取得群組成員，以下結果不包含：${names}`));
+        }
+        blocks.push({ type: 'divider' });
+
+        if (targets.length === 0) {
+            blocks.push(section('沒有需要檢查的成員。'));
+        } else if (missing.length === 0) {
+            blocks.push(section(`✅ ${targets.length} 人都已按 reaction。`));
+        } else {
+            blocks.push(section(`*${targets.length} 人中有 ${missing.length} 人還沒按 reaction：*`));
+            blocks.push(...mentionChunks(missing).map(section));
+        }
+        return blocks;
+    }
+}
+
+async function fetchMessage(client: WebClient, channel: string, ts: string, threadTs?: string) {
+    const range = { channel, oldest: ts, latest: ts, inclusive: true };
+    // conversations.history does not return thread replies. conversations.replies may also return
+    // the thread's parent, hence no limit of 1 and the match on ts.
+    const res = threadTs && threadTs !== ts
+        ? await client.conversations.replies({ ...range, ts: threadTs })
+        : await client.conversations.history({ ...range, limit: 1 });
+    return res.messages?.find((m) => m.ts === ts);
+}
+
+/** The users the message is addressed to; `expected` is undefined when it mentions nobody. */
+async function getExpectedUsers(
+    client: WebClient, channel: string, mentions: Mentions, logger: App['logger'],
+): Promise<{ expected?: Set<string>; failedGroups: string[] }> {
+    const failedGroups: string[] = [];
+    if (!hasMentions(mentions)) return { failedGroups };
+
+    const expected = new Set(mentions.users);
+    if (mentions.broadcast) {
+        let cursor: string | undefined;
+        do {
+            const res = await client.conversations.members({ channel, limit: 200, cursor });
+            res.members?.forEach((id) => expected.add(id));
+            cursor = res.response_metadata?.next_cursor || undefined;
+        } while (cursor);
+    }
+    await Promise.all([...mentions.userGroups].map(async (usergroup) => {
+        try {
+            const res = await client.usergroups.users.list({ usergroup });
+            res.users?.forEach((id) => expected.add(id));
+        } catch (err) {
+            logger.error(`Failed to list members of user group ${usergroup}`, err);
+            failedGroups.push(usergroup);
+        }
+    }));
+    return { expected, failedGroups };
+}
+
+function describeScope(mentions: Mentions): string {
+    if (!hasMentions(mentions)) return '所有成員（訊息沒有 mention 任何人）';
+    const parts: string[] = [];
+    if (mentions.broadcast) parts.push('頻道所有成員');
+    if (mentions.userGroups.size > 0) parts.push(`${mentions.userGroups.size} 個被 mention 的群組`);
+    if (mentions.users.size > 0) parts.push('被 mention 的人');
+    return parts.join('、');
+}
+
+function section(text: string): KnownBlock {
+    return { type: 'section', text: { type: 'mrkdwn', text } };
+}
+
+function modal(blocks: KnownBlock[]): ModalView {
+    return {
+        type: 'modal',
+        title: { type: 'plain_text', text: 'Reaction 檢查' },
+        close: { type: 'plain_text', text: '關閉' },
+        blocks,
+    };
 }
