@@ -45,7 +45,32 @@ export interface Config {
     webhookRelay:
         | { enabled: false }
         | { enabled: true; publicBaseUrl: string };
+    mentionQa:
+        | { enabled: false }
+        | MentionQaConfig;
 }
+
+export type MentionQaConfig = {
+    enabled: true;
+    llmBaseUrl: string;
+    llmApiKey: string;
+    llmMainModel: string;
+    llmFastModel: string;
+    llmOcrModel: string;
+    wikiUrl: string;
+    wikiToken?: string;
+    wikiSiteId: string;
+    bambuWikiUrl: string;
+    defaultTargets: string[];
+    maxToolRounds: number;
+    deepSearchMaxRounds: number;
+    toolTimeoutMs: number;
+    ocrTimeoutMs: number;
+    dailySyncEnabled: boolean;
+    dailySyncHour: number;
+    dailySyncMinute: number;
+    dailySyncTimeZone: string;
+};
 
 export type ListenAddr = { host?: string; port: number };
 
@@ -83,6 +108,15 @@ function optional(name: string): string | undefined {
     return process.env[name] || undefined;
 }
 
+function parseIntInRange(raw: string | undefined, fallback: number, min: number, max: number, name: string): number {
+    if (!raw) return fallback;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < min || n > max) {
+        throw new Error(`Env ${name} must be an integer between ${min} and ${max} (got ${JSON.stringify(raw)}).`);
+    }
+    return n;
+}
+
 export function loadConfig(): Config {
     const useGoogleDriveCheck = process.env.USE_GOOGLE_DRIVE_CHECK === 'true';
 
@@ -107,6 +141,35 @@ export function loadConfig(): Config {
         const publicBaseUrl = optional('WEBHOOK_PUBLIC_BASE_URL');
         if (!publicBaseUrl) throw new Error('Env WEBHOOK_PUBLIC_BASE_URL is required when USE_WEBHOOK_RELAY=true.');
         webhookRelay = { enabled: true, publicBaseUrl };
+    }
+
+    let mentionQa: Config['mentionQa'] = { enabled: false };
+    if (process.env.USE_MENTION_QA === 'true') {
+        const llmApiKey = optional('MENTION_QA_LLM_API_KEY') ?? optional('LLM_API_KEY');
+        if (!llmApiKey) {
+            throw new Error('Env MENTION_QA_LLM_API_KEY (or LLM_API_KEY) is required when USE_MENTION_QA=true.');
+        }
+        mentionQa = {
+            enabled: true,
+            llmBaseUrl: (optional('MENTION_QA_LLM_BASE_URL') ?? 'https://llm.winlab.tw/v1').replace(/\/+$/, ''),
+            llmApiKey,
+            llmMainModel: optional('MENTION_QA_LLM_MAIN_MODEL') ?? 'qwen4-35b-a3b-fp8',
+            llmFastModel: optional('MENTION_QA_LLM_FAST_MODEL') ?? 'qwen3.8-flash-next',
+            llmOcrModel: optional('MENTION_QA_LLM_OCR_MODEL') ?? 'mineru-standard',
+            wikiUrl: (optional('MENTION_QA_WIKI_URL') ?? 'https://wiki.cmsrobotics.org').replace(/\/+$/, ''),
+            wikiToken: optional('MENTION_QA_WIKI_TOKEN') ?? optional('WIKI_CMSROBOTICS_TOKEN'),
+            wikiSiteId: optional('MENTION_QA_WIKI_SITE_ID') ?? 'aac938dd-f733-4029-9386-b7814c761a7c',
+            bambuWikiUrl: (optional('MENTION_QA_BAMBU_WIKI_URL') ?? 'https://wiki.bambulab.com').replace(/\/+$/, ''),
+            defaultTargets: (optional('MENTION_QA_DEFAULT_TARGETS') ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+            maxToolRounds: parseIntInRange(optional('MENTION_QA_MAX_TOOL_ROUNDS'), 5, 1, 15, 'MENTION_QA_MAX_TOOL_ROUNDS'),
+            deepSearchMaxRounds: parseIntInRange(optional('MENTION_QA_DEEP_SEARCH_MAX_ROUNDS'), 7, 1, 20, 'MENTION_QA_DEEP_SEARCH_MAX_ROUNDS'),
+            toolTimeoutMs: parseIntInRange(optional('MENTION_QA_TOOL_TIMEOUT_MS'), 12000, 1000, 120000, 'MENTION_QA_TOOL_TIMEOUT_MS'),
+            ocrTimeoutMs: parseIntInRange(optional('MENTION_QA_OCR_TIMEOUT_MS'), 35000, 1000, 180000, 'MENTION_QA_OCR_TIMEOUT_MS'),
+            dailySyncEnabled: process.env.MENTION_QA_DAILY_SYNC_ENABLED !== 'false',
+            dailySyncHour: parseIntInRange(optional('MENTION_QA_DAILY_SYNC_HOUR'), 4, 0, 23, 'MENTION_QA_DAILY_SYNC_HOUR'),
+            dailySyncMinute: parseIntInRange(optional('MENTION_QA_DAILY_SYNC_MINUTE'), 0, 0, 59, 'MENTION_QA_DAILY_SYNC_MINUTE'),
+            dailySyncTimeZone: optional('MENTION_QA_DAILY_SYNC_TIMEZONE') ?? 'Asia/Taipei',
+        };
     }
 
     return {
@@ -147,5 +210,6 @@ export function loadConfig(): Config {
         },
         api,
         webhookRelay,
+        mentionQa,
     };
 }
