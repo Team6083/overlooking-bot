@@ -9,12 +9,13 @@ import { buildComplianceBlocks, encodeRecheckValue } from './report';
 const DRIVE_LINK_PATTERNS = [
     /https?:\/\/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/g,
     /https?:\/\/drive\.google\.com\/drive\/(?:u\/\d+\/)?folders\/([a-zA-Z0-9_-]+)/g,
-    /https?:\/\/docs\.google\.com\/(?:document|spreadsheets|presentation|forms|drawings)\/d\/([a-zA-Z0-9_-]+)/g,
+    // /d/e/<id> links carry a published ID, not a Drive file ID, so they are skipped
+    /https?:\/\/docs\.google\.com\/(?:document|spreadsheets|presentation|forms|drawings)\/d\/(?!e(?![a-zA-Z0-9_-]))([a-zA-Z0-9_-]+)/g,
     /https?:\/\/drive\.google\.com\/open\?(?:[^&\s]*&)*id=([a-zA-Z0-9_-]+)/g,
     /https?:\/\/drive\.google\.com\/uc\?(?:[^&\s]*&)*id=([a-zA-Z0-9_-]+)/g,
 ];
 
-function extractDriveLinks(text: string): Array<{ id: string; url: string }> {
+export function extractDriveLinks(text: string): Array<{ id: string; url: string }> {
     const seen = new Set<string>();
     const results: Array<{ id: string; url: string }> = [];
 
