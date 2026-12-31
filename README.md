@@ -124,7 +124,7 @@ When an item can never turn compliant (the file was deleted, the bot lost access
 
 Each `driveComplianceJobs` document (one per message and file) also stores: `user` (poster), `auditMessage` (`{ channel, ts }`), `result` (the latest result), `lastCheckedAt`, `checkCount`, `manualResolution`, `history` (`[{ kind?, checkedAt, checkedBy, status, violations, failed?, errorMessage?, note? }]`, the initial check first with `checkedBy: "system"`), `resolvedAt` (set when a non-compliant file turns compliant, cleared if it regresses) and a temporary `recheckingAt`/`recheckingToken` lock. Documents created before this feature lack these fields.
 
-With neither approved-location variable set, only sharing settings are checked. The service account must be able to read a file to check it; otherwise the report says the file is not accessible or cannot be checked.
+With neither approved-location variable set, only sharing settings are checked. The service account must be able to read a file to check it; otherwise the report says the file is not accessible or cannot be checked. Published links (`docs.google.com/.../d/e/...`, such as Forms responder and "publish to web" links) are skipped without a report, because they carry a published ID rather than a Drive file ID that the Drive API could look up.
 
 ### HTTP server
 
