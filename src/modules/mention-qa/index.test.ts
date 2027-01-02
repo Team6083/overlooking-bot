@@ -34,6 +34,9 @@ function makeConfig(overrides: Partial<MentionQaConfig> = {}): MentionQaConfig {
         defaultTargets: [],
         maxToolRounds: 3,
         deepSearchMaxRounds: 4,
+        detailsMode: 'on_demand',
+        triageReasoningEffort: 'low',
+        agentReasoningEffort: 'low',
         toolTimeoutMs: 5000,
         ocrTimeoutMs: 5000,
         dailySyncEnabled: false,
@@ -769,5 +772,209 @@ describe('mention-qa MentionQaModule', () => {
 
         const homeBlocks = JSON.stringify(await mod.renderHomeSection(makeSlackClient({ UUSER: false }).client, 'UUSER'));
         assert.match(homeBlocks, /上次同步失敗/);
+    });
+
+    it('keeps tools and sets tool_choice=none on the final round to preserve prefix cache', async () => {
+        const { store } = makeFakeStore();
+        const cfg = makeConfig({ maxToolRounds: 2 });
+        const bodies: Array<Record<string, unknown>> = [];
+        const tools = {
+            syncCatalog: async () => ({ ok: true as const, pageCount: 1, truncated: false, glossaryCount: 0, syncedAt: 1700000000 }),
+            newSession: () => ({
+                citationsByUrl: new Map(),
+                toolsUsed: ['search_team_wiki'],
+                executeOne: async () => '',
+                executeBatch: async () => [{ id: 'tc1', name: 'search_team_wiki', output: 'PETG flow ratio = 0.95' }],
+                selectCitations: () => [],
+            }),
+        } as unknown as MentionQaTools;
+
+        const engine = new AgentEngine(
+            cfg,
+            tools,
+            new SlackAttachmentProcessor({
+                slackBotToken: 'xoxb',
+                llmBaseUrl: cfg.llmBaseUrl,
+                llmApiKey: cfg.llmApiKey,
+                llmOcrModel: cfg.llmOcrModel,
+                ocrTimeoutMs: 5000,
+                store,
+            }),
+            store,
+            (async (_url: string | URL | Request, init?: RequestInit) => {
+                const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+                bodies.push(body);
+                if (bodies.length === 1) {
+                    return new Response(
+                        JSON.stringify({
+                            choices: [{
+                                message: {
+                                    content: '',
+                                    tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'search_team_wiki', arguments: '{"query":"PETG"}' } }],
+                                },
+                            }],
+                            usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 },
+                        }),
+                        { status: 200, headers: { 'content-type': 'application/json' } },
+                    );
+                }
+                return new Response(
+                    JSON.stringify({
+                        choices: [{ message: { content: '*結論：* PETG 流量比例預設 0.95。' } }],
+                        usage: { prompt_tokens: 150, completion_tokens: 20, total_tokens: 170 },
+                    }),
+                    { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+            }) as typeof fetch,
+        );
+
+        const res = await engine.handleQuestion({ question: 'PETG 流量比例？', skipTriage: true });
+        assert.equal(bodies.length, 2);
+        assert.equal(bodies[0].tool_choice, 'auto');
+        assert.ok(Array.isArray(bodies[0].tools) && bodies[0].tools.length > 0);
+        assert.equal(bodies[1].tool_choice, 'none');
+        assert.ok(Array.isArray(bodies[1].tools) && bodies[1].tools.length > 0);
+        assert.equal(bodies[0].reasoning_effort, 'low');
+        assert.equal(bodies[0].max_tokens, 1200);
+        assert.equal(res.canExpandDetails, true);
+        assert.match(res.evidenceContext ?? '', /0\.95/);
+    });
+
+    it('falls back without reasoning_effort on HTTP 400 and skips it on subsequent calls for that model', async () => {
+        const { store } = makeFakeStore();
+        const cfg = makeConfig({ triageReasoningEffort: 'minimal' });
+        const sentBodies: Array<Record<string, unknown>> = [];
+        const engine = new AgentEngine(
+            cfg,
+            makeFakeTools(),
+            new SlackAttachmentProcessor({
+                slackBotToken: 'xoxb',
+                llmBaseUrl: cfg.llmBaseUrl,
+                llmApiKey: cfg.llmApiKey,
+                llmOcrModel: cfg.llmOcrModel,
+                ocrTimeoutMs: 5000,
+                store,
+            }),
+            store,
+            (async (_url: string | URL | Request, init?: RequestInit) => {
+                const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+                sentBodies.push(body);
+                if ('reasoning_effort' in body) {
+                    return new Response('{"error":{"message":"reasoning_effort invalid"}}', { status: 400 });
+                }
+                return new Response(
+                    JSON.stringify({
+                        choices: [{ message: { content: '{"should_respond":true,"tier_hint":"search","reason":"ok"}' } }],
+                        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+                    }),
+                    { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+            }) as typeof fetch,
+        );
+
+        const t1 = await engine.triageMessage({ question: 'PETG 溫度是多少？' });
+        const t2 = await engine.triageMessage({ question: 'PLA 溫度是多少？' });
+        assert.equal(t1.tierHint, 'search');
+        assert.equal(t2.tierHint, 'search');
+        assert.equal(sentBodies.length, 3);
+        assert.equal(sentBodies[0].reasoning_effort, 'minimal');
+        assert.equal('reasoning_effort' in sentBodies[1], false);
+        assert.equal('reasoning_effort' in sentBodies[2], false);
+    });
+
+    it('generates on-demand details once, caches them, and respects master bot switch', async () => {
+        const { store } = makeFakeStore();
+        await store.replaceTargets(['UTARGET'], 'admin');
+        let detailCalls = 0;
+        const mod = makeModule({
+            store,
+            handleFn: async () => ({
+                tier: 'search',
+                answerText: '*結論：* 預設流量 0.95。',
+                summaryText: '*結論：* 預設流量 0.95。',
+                detailsText: '',
+                citations: [{ title: 'Bambu Wiki', url: 'https://wiki.bambulab.com/petg', sourceType: 'official_doc' }],
+                toolsUsed: ['search_bambu_wiki'],
+                shouldAutoEscalate: false,
+                escalationReason: '',
+                evidenceContext: '[search_bambu_wiki] PETG flow ratio 0.95',
+                canExpandDetails: true,
+            }),
+        });
+        (mod.engine as unknown as Record<string, unknown>).generateDetails = async () => {
+            detailCalls += 1;
+            return '*步驟 1：* 調整流量比例至 0.95。';
+        };
+
+        const { client, events } = makeSlackClient({});
+        await mod.processAndReply(client, {
+            channelId: 'C1',
+            threadTs: '900.1',
+            sourceMsgTs: '900.1',
+            question: '<@UTARGET> PETG 流量多少',
+            askerUserId: 'UASK',
+            targetUserIds: ['UTARGET'],
+            isDirectBot: false,
+            deepSearch: false,
+            threadHistory: [],
+        });
+
+        const updateEvt = events.find((e) => e.op === 'chat.update');
+        assert.ok(updateEvt);
+        const msgTs = String(updateEvt.args.ts);
+        assert.ok(JSON.stringify(updateEvt.args.blocks).includes('mention_qa_show_details'));
+        const savedBefore = await store.getBotReply('C1', msgTs);
+        assert.equal(savedBefore?.evidenceContext, '[search_bambu_wiki] PETG flow ratio 0.95');
+        assert.equal(savedBefore?.detailsText, '');
+
+        // Master switch OFF blocks on-demand generation ephemerally.
+        await store.setBotEnabled(false, 'UADMIN');
+        const pausedClient = makeSlackClient({});
+        await mod.handleShowDetailsAction(
+            { actions: [{ value: 'C1|900.1' }], user: { id: 'UASK' }, message: { ts: msgTs, blocks: updateEvt.args.blocks } },
+            pausedClient.client,
+        );
+        assert.equal(detailCalls, 0);
+        assert.equal(pausedClient.events.length, 1);
+        assert.equal(pausedClient.events[0].op, 'chat.postEphemeral');
+        assert.match(String(pausedClient.events[0].args.text), /暫停/);
+
+        // Re-enable: first click generates & caches details.
+        await store.setBotEnabled(true, 'UADMIN');
+        const firstClick = makeSlackClient({});
+        await mod.handleShowDetailsAction(
+            { actions: [{ value: 'C1|900.1' }], user: { id: 'UASK' }, message: { ts: msgTs, blocks: updateEvt.args.blocks } },
+            firstClick.client,
+        );
+        assert.equal(detailCalls, 1);
+        assert.deepEqual(firstClick.events.map((e) => e.op), ['chat.postMessage', 'chat.update', 'chat.update']);
+        assert.match(JSON.stringify(firstClick.events[1].args.blocks), /0\.95/);
+        assert.ok(!JSON.stringify(firstClick.events[2].args.blocks).includes('mention_qa_show_details'));
+        const savedAfter = await store.getBotReply('C1', msgTs);
+        assert.match(savedAfter?.detailsText ?? '', /調整流量比例/);
+
+        // Second click serves cached details without calling generateDetails again.
+        const secondClick = makeSlackClient({});
+        await mod.handleShowDetailsAction(
+            { actions: [{ value: 'C1|900.1' }], user: { id: 'UASK' }, message: { ts: msgTs, blocks: updateEvt.args.blocks } },
+            secondClick.client,
+        );
+        assert.equal(detailCalls, 1);
+        assert.equal(secondClick.events[0].op, 'chat.postMessage');
+        assert.match(JSON.stringify(secondClick.events[0].args.blocks), /調整流量比例/);
+    });
+
+    it('adds spaces around bold and code spans adjacent to full-width punctuation in stats views', async () => {
+        const { store } = makeFakeStore();
+        await store.logLlmUsage({ model: 'qwen4-35b-a3b-fp8', stage: 'agent', promptTokens: 100, completionTokens: 20, totalTokens: 120 });
+        await store.saveBudgetSnapshot({ spend: 0.05, maxBudget: 30, rpmLimit: 600, tpmLimit: 1000000 });
+        const mod = makeModule({ store });
+        const { client } = makeSlackClient({ UADMIN: true });
+
+        const combined = JSON.stringify(await mod.renderHomeSection(client, 'UADMIN'))
+            + JSON.stringify(await mod.buildAdminStatsModal());
+        for (const bad of ['｜*', '｜`', '：`', '（`', '，`']) {
+            assert.equal(combined.includes(bad), false, `Found unspaced mrkdwn collision: ${bad}`);
+        }
     });
 });

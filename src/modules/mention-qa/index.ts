@@ -76,6 +76,7 @@ export class MentionQaModule {
     private reactionsMissingScope = false;
     private syncInFlight: Promise<WikiSyncStats> | null = null;
     private syncTimer: NodeJS.Timeout | undefined;
+    private expandingDetails = new Set<string>();
     private stopped = false;
     private startedAtMs = Date.now();
 
@@ -372,11 +373,11 @@ export class MentionQaModule {
                         type: 'mrkdwn',
                         text: (
                             ':bar_chart: *管理員狀態統計與總開關*\n'
-                            + `• *本機累計 Token：* \`${st.usageAll.totalTokens.toLocaleString()}\`（\`${st.usageAll.calls}\` 次呼叫）｜`
-                            + `*今日：* \`${st.usageToday.totalTokens.toLocaleString()}\`（\`${st.usageToday.calls}\` 次）\n`
+                            + `• *本機累計 Token：* \`${st.usageAll.totalTokens.toLocaleString()}\` （ \`${st.usageAll.calls}\` 次呼叫） ｜ `
+                            + `*今日：* \`${st.usageToday.totalTokens.toLocaleString()}\` （ \`${st.usageToday.calls}\` 次）\n`
                             + `• *Winlab API 額度：* ${budgetLine}\n`
-                            + `• *服務概況：* 討論串 \`${st.threadsTotal}\`（進行中 \`${st.threadsActive}\`／已轉交 \`${st.threadsEscalated}\`）`
-                            + `｜回覆 \`${st.botRepliesCount}\`｜轉交 \`${escalations}\`｜運行 \`${uptimeStr}\``
+                            + `• *服務概況：* 討論串 \`${st.threadsTotal}\` （進行中 \`${st.threadsActive}\` ／ 已轉交 \`${st.threadsEscalated}\` ）`
+                            + ` ｜ 回覆 \`${st.botRepliesCount}\` ｜ 轉交 \`${escalations}\` ｜ 運行 \`${uptimeStr}\``
                         ),
                     },
                 },
@@ -417,18 +418,18 @@ export class MentionQaModule {
         if (budget.spend !== undefined || budget.maxBudget !== undefined || budget.rpmLimit !== undefined) {
             budgetText = `• *花費／上限：* \`$${(budget.spend ?? 0).toFixed(4)}\`${budget.maxBudget !== undefined ? ` / \`$${budget.maxBudget.toFixed(2)}\`` : ''}`;
             if (budget.rpmLimit || budget.tpmLimit) {
-                budgetText += `\n• *速率限額：* RPM \`${budget.rpmLimit ?? '-'}\`｜TPM \`${budget.tpmLimit ?? '-'}\``;
+                budgetText += `\n• *速率限額：* RPM \`${budget.rpmLimit ?? '-'}\` ｜ TPM \`${budget.tpmLimit ?? '-'}\``;
             }
             if (budget.updatedAt) budgetText += `\n• *快照時間：* ${slackDate(budget.updatedAt)}`;
         }
 
         const fmtUsage = (label: string, u: typeof st.usageAll) =>
-            `• *${label}：* \`${u.totalTokens.toLocaleString()}\` tokens（輸入 \`${u.promptTokens.toLocaleString()}\` / 輸出 \`${u.completionTokens.toLocaleString()}\` / 思考 \`${u.reasoningTokens.toLocaleString()}\`）｜\`${u.calls}\` 次${u.ocrPages ? `｜OCR \`${u.ocrPages}\` 頁` : ''}`;
+            `• *${label}：* \`${u.totalTokens.toLocaleString()}\` tokens（輸入 \`${u.promptTokens.toLocaleString()}\` / 輸出 \`${u.completionTokens.toLocaleString()}\` / 思考 \`${u.reasoningTokens.toLocaleString()}\` ） ｜ \`${u.calls}\` 次${u.ocrPages ? ` ｜ OCR \`${u.ocrPages}\` 頁` : ''}`;
 
         const modelLines = st.usageAll.byModel.map((m) => (
             m.ocrPages && !m.totalTokens
-                ? `• \`${m.model}\`：OCR \`${m.ocrPages}\` 頁（\`${m.calls}\` 次）`
-                : `• \`${m.model}\`：\`${m.totalTokens.toLocaleString()}\` tokens（\`${m.promptTokens.toLocaleString()}\` in / \`${m.completionTokens.toLocaleString()}\` out，\`${m.calls}\` 次）`
+                ? `• \`${m.model}\` ：OCR \`${m.ocrPages}\` 頁（ \`${m.calls}\` 次）`
+                : `• \`${m.model}\` ： \`${m.totalTokens.toLocaleString()}\` tokens（ \`${m.promptTokens.toLocaleString()}\` in / \`${m.completionTokens.toLocaleString()}\` out， \`${m.calls}\` 次）`
         ));
         const fb = st.feedbackCounts;
         const recentLines = st.recentQuestions.map((r) => `• \`[${r.actionTaken || r.tier}]\` ${(r.question || '（無文字）').replace(/\n/g, ' ').slice(0, 48)}`);
@@ -446,9 +447,9 @@ export class MentionQaModule {
                         text: (
                             ':robot_face: *系統與總開關狀態*\n'
                             + `• *總開關：* ${switchDesc}\n`
-                            + `• *運行時長：* \`${uptimeStr}\`｜*代答啟用人數：* \`${st.enabledTargetsCount}\`\n`
+                            + `• *運行時長：* \`${uptimeStr}\` ｜ *代答啟用人數：* \`${st.enabledTargetsCount}\`\n`
                             + `• *知識庫：* Wiki \`${syncStats?.pageCount ?? 0}\` 頁 / 詞彙 \`${syncStats?.glossaryCount ?? 0}\` 筆 / 快取 \`${st.docCacheCount}\` 筆\n`
-                            + `• *上次同步：* ${syncStats?.syncedAt ? slackDate(syncStats.syncedAt) : '尚未同步'}${syncStats?.lastError ? `（:warning: 最近一次失敗${syncStats.lastFailedAt ? `：${slackDate(syncStats.lastFailedAt)}` : ''}）` : ''}｜*下次自動同步：* ${syncStats?.nextAutoSyncAt ? slackDate(syncStats.nextAutoSyncAt) : '未啟用'}`
+                            + `• *上次同步：* ${syncStats?.syncedAt ? slackDate(syncStats.syncedAt) : '尚未同步'}${syncStats?.lastError ? `（:warning: 最近一次失敗${syncStats.lastFailedAt ? `：${slackDate(syncStats.lastFailedAt)}` : ''}）` : ''} ｜ *下次自動同步：* ${syncStats?.nextAutoSyncAt ? slackDate(syncStats.nextAutoSyncAt) : '未啟用'}`
                         ),
                     },
                 },
@@ -477,8 +478,8 @@ export class MentionQaModule {
                         type: 'mrkdwn',
                         text: (
                             ':speech_balloon: *問答與轉交統計*\n'
-                            + `• *討論串：* 總數 \`${st.threadsTotal}\`（進行中 \`${st.threadsActive}\`／已轉交 \`${st.threadsEscalated}\`）\n`
-                            + `• *動作統計：* 一般回覆 \`${fb.reply ?? 0}\`｜擴大搜尋 \`${fb.deep_search ?? 0}\`｜展開詳細 \`${fb.show_details ?? 0}\`｜按鈕轉交 \`${fb.escalate_button ?? 0}\`｜自然語言轉交 \`${(fb.nl_escalate ?? 0) + (fb.nl_escalate_repeat ?? 0)}\`\n`
+                            + `• *討論串：* 總數 \`${st.threadsTotal}\` （進行中 \`${st.threadsActive}\` ／ 已轉交 \`${st.threadsEscalated}\` ）\n`
+                            + `• *動作統計：* 一般回覆 \`${fb.reply ?? 0}\` ｜ 擴大搜尋 \`${fb.deep_search ?? 0}\` ｜ 展開詳細 \`${fb.show_details ?? 0}\` ｜ 按鈕轉交 \`${fb.escalate_button ?? 0}\` ｜ 自然語言轉交 \`${(fb.nl_escalate ?? 0) + (fb.nl_escalate_repeat ?? 0)}\`\n`
                             + `*最近 5 筆紀錄*\n${recentLines.join('\n') || '_尚無紀錄_'}`
                         ),
                     },
@@ -919,7 +920,7 @@ export class MentionQaModule {
             targetUserIds: input.targetUserIds,
             tier: result.tier,
             isDirectBotMention: input.isDirectBot,
-            hasDetails: Boolean(result.detailsText),
+            hasDetails: Boolean(result.detailsText || result.canExpandDetails),
         });
         const fallback = normalizeForSlack(summaryText).slice(0, 1500);
 
@@ -940,6 +941,7 @@ export class MentionQaModule {
                 summaryText,
                 detailsText: result.detailsText,
                 citations: result.citations,
+                evidenceContext: result.evidenceContext,
             });
         }
 
@@ -1034,7 +1036,7 @@ export class MentionQaModule {
         if (input.sourceMsgTs) await this.addReaction(client, input.channelId, input.sourceMsgTs, 'white_check_mark');
     }
 
-    private async handleShowDetailsAction(body: Record<string, unknown>, client: WebClient): Promise<void> {
+    async handleShowDetailsAction(body: Record<string, unknown>, client: WebClient): Promise<void> {
         const actionVal = String(((body.actions as Array<{ value?: string }> | undefined)?.[0]?.value) ?? '');
         const sep = actionVal.indexOf('|');
         if (sep < 0) return;
@@ -1045,7 +1047,7 @@ export class MentionQaModule {
         const msgTs = String(msg.ts ?? '');
 
         const saved = msgTs ? await this.store.getBotReply(channelId, msgTs) : null;
-        if (!saved?.detailsText.trim()) {
+        if (!saved || (!saved.detailsText.trim() && !saved.summaryText.trim() && !saved.question.trim())) {
             await client.chat.postMessage({
                 channel: channelId,
                 thread_ts: threadTs,
@@ -1054,27 +1056,106 @@ export class MentionQaModule {
             return;
         }
 
-        await client.chat.postMessage({
-            channel: channelId,
-            thread_ts: threadTs,
-            text: normalizeForSlack(saved.detailsText).slice(0, 1500),
-            blocks: buildDetailsBlocks(saved.detailsText, saved.citations),
-        });
-        await this.store.logFeedback({
-            channelId,
-            threadTs,
-            question: saved.question,
-            tier: 'details',
-            actionTaken: 'show_details',
-        });
-
-        if (msgTs && msg.blocks?.length) {
-            await client.chat.update({
+        if (saved.detailsText.trim()) {
+            await client.chat.postMessage({
                 channel: channelId,
-                ts: msgTs,
-                text: msg.text || '重點摘要',
-                blocks: markBlocksDetailsExpanded(msg.blocks, actorId),
+                thread_ts: threadTs,
+                text: normalizeForSlack(saved.detailsText).slice(0, 1500),
+                blocks: buildDetailsBlocks(saved.detailsText, saved.citations),
+            });
+            await this.store.logFeedback({
+                channelId,
+                threadTs,
+                question: saved.question,
+                tier: 'details',
+                actionTaken: 'show_details',
+            });
+            if (msgTs && msg.blocks?.length) {
+                await client.chat.update({
+                    channel: channelId,
+                    ts: msgTs,
+                    text: msg.text || '重點摘要',
+                    blocks: markBlocksDetailsExpanded(msg.blocks, actorId),
+                }).catch(() => {});
+            }
+            return;
+        }
+
+        if (!(await this.store.isBotEnabled())) {
+            await client.chat.postEphemeral({
+                channel: channelId,
+                user: actorId,
+                thread_ts: threadTs,
+                text: '⏸ Overlooking Bot 目前已由管理員暫停，暫時無法即時產生詳細資訊。',
             }).catch(() => {});
+            return;
+        }
+
+        const lockKey = `${channelId}:${msgTs}`;
+        if (this.expandingDetails.has(lockKey)) return;
+        this.expandingDetails.add(lockKey);
+
+        let placeholderTs = '';
+        try {
+            const placeholder = await client.chat.postMessage({
+                channel: channelId,
+                thread_ts: threadTs,
+                text: ':book: 正在整理完整步驟與詳細說明…',
+            });
+            placeholderTs = String(placeholder.ts ?? '');
+
+            const detailsText = await this.engine.generateDetails({
+                question: saved.question,
+                summaryText: saved.summaryText,
+                evidenceContext: saved.evidenceContext ?? '',
+                citations: saved.citations,
+                channelId,
+                threadTs,
+            });
+            if (!detailsText) {
+                if (placeholderTs) {
+                    await client.chat.update({
+                        channel: channelId,
+                        ts: placeholderTs,
+                        text: '暫時未能整理出詳細資訊，請稍後重試或點擊「🔍 擴大搜尋」。',
+                    });
+                }
+                return;
+            }
+
+            await this.store.updateBotReplyDetails(channelId, msgTs, detailsText);
+            const fallback = normalizeForSlack(detailsText).slice(0, 1500);
+            const blocks = buildDetailsBlocks(detailsText, saved.citations);
+            if (placeholderTs) {
+                await client.chat.update({ channel: channelId, ts: placeholderTs, text: fallback, blocks });
+            } else {
+                await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: fallback, blocks });
+            }
+            await this.store.logFeedback({
+                channelId,
+                threadTs,
+                question: saved.question,
+                tier: 'details',
+                actionTaken: 'show_details',
+            });
+            if (msgTs && msg.blocks?.length) {
+                await client.chat.update({
+                    channel: channelId,
+                    ts: msgTs,
+                    text: msg.text || '重點摘要',
+                    blocks: markBlocksDetailsExpanded(msg.blocks, actorId),
+                }).catch(() => {});
+            }
+        } catch (err) {
+            console.error('mention-qa on-demand details failed:', err);
+            const errMsg = '抱歉，整理詳細資訊時發生錯誤，請稍後重試或點擊「🔍 擴大搜尋」。';
+            if (placeholderTs) {
+                await client.chat.update({ channel: channelId, ts: placeholderTs, text: errMsg }).catch(() => {});
+            } else {
+                await client.chat.postMessage({ channel: channelId, thread_ts: threadTs, text: errMsg }).catch(() => {});
+            }
+        } finally {
+            this.expandingDetails.delete(lockKey);
         }
     }
 

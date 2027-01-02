@@ -163,8 +163,11 @@ The REST API and the webhook relay share one HTTP server. It starts only when at
 | `MENTION_QA_WIKI_SITE_ID` | `aac938dd-f733-4029-9386-b7814c761a7c` | Team Wiki site ID |
 | `MENTION_QA_BAMBU_WIKI_URL` | `https://wiki.bambulab.com` | Bambu Lab Wiki base URL |
 | `MENTION_QA_DEFAULT_TARGETS` | — | Comma-separated Slack user IDs seeded into `mentionQaConfig` when no list exists yet |
-| `MENTION_QA_MAX_TOOL_ROUNDS` | `5` | Maximum tool-calling rounds for normal questions (`1`–`15`) |
-| `MENTION_QA_DEEP_SEARCH_MAX_ROUNDS` | `7` | Maximum tool-calling rounds for "擴大搜尋" (`1`–`20`) |
+| `MENTION_QA_MAX_TOOL_ROUNDS` | `4` | Maximum tool-calling rounds for normal questions (`1`–`15`) |
+| `MENTION_QA_DEEP_SEARCH_MAX_ROUNDS` | `6` | Maximum tool-calling rounds for "擴大搜尋" (`1`–`20`) |
+| `MENTION_QA_DETAILS_MODE` | `on_demand` | `on_demand` generates expandable details only when clicked (saves output tokens); `eager` generates both parts upfront |
+| `MENTION_QA_TRIAGE_REASONING_EFFORT` | `low` | Reasoning effort for triage/follow-up (`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `off`; auto-omitted on HTTP 400) |
+| `MENTION_QA_AGENT_REASONING_EFFORT` | `low` | Reasoning effort for agent/details calls (`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `off`; auto-omitted on HTTP 400) |
 | `MENTION_QA_TOOL_TIMEOUT_MS` | `12000` | Per-tool HTTP timeout in ms (`1000`–`120000`) |
 | `MENTION_QA_OCR_TIMEOUT_MS` | `35000` | OCR HTTP timeout in ms (`1000`–`180000`) |
 | `MENTION_QA_DAILY_SYNC_ENABLED` | `true` | Enable scheduled daily Wiki catalog sync |

@@ -92,6 +92,7 @@ export class MentionQaStore {
         summaryText: string;
         detailsText: string;
         citations: Citation[];
+        evidenceContext?: string;
     }): Promise<void> {
         const _id = `${input.channelId}:${input.msgTs}`;
         const existing = await this.replies.findOne({ _id });
@@ -105,9 +106,17 @@ export class MentionQaStore {
                 summaryText: input.summaryText,
                 detailsText: input.detailsText,
                 citations: input.citations,
+                evidenceContext: input.evidenceContext ?? existing?.evidenceContext ?? '',
                 createdAt: existing?.createdAt ?? new Date(),
             },
             { upsert: true },
+        );
+    }
+
+    async updateBotReplyDetails(channelId: string, msgTs: string, detailsText: string): Promise<void> {
+        await this.replies.updateOne(
+            { _id: `${channelId}:${msgTs}` },
+            { $set: { detailsText } },
         );
     }
 

@@ -1,13 +1,14 @@
 import type { MentionQaConfig } from '../../config';
 import { attachmentAgentContext, attachmentTriageSummary, SlackAttachmentProcessor } from './attachments';
 import { sanitizeModelOutput, splitSummaryAndDetails } from './formatter';
-import { buildAgentSystemPrompt, buildDeepSearchAddendum, ESCALATED_FOLLOWUP_PROMPT, TRIAGE_SYSTEM_PROMPT } from './prompts';
+import { buildAgentSystemPrompt, buildDeepSearchAddendum, buildDetailsSystemPrompt, ESCALATED_FOLLOWUP_PROMPT, TRIAGE_SYSTEM_PROMPT } from './prompts';
 import type { MentionQaStore } from './store';
 import { MentionQaTools, TOOL_SCHEMAS } from './tools';
 import type {
     AgentResult,
     AttachmentBatch,
     ChatThreadMessage,
+    Citation,
     FollowupDecision,
     LlmUsageTotals,
     OpenAiToolCall,
@@ -92,6 +93,7 @@ interface ChatCompletionResponse {
 
 export class AgentEngine {
     private fetchFn: typeof fetch;
+    private unsupportedReasoningEffortModels = new Set<string>();
 
     constructor(
         private config: MentionQaConfig,
@@ -109,18 +111,40 @@ export class AgentEngine {
         channelId = '',
         threadTs = '',
     ): Promise<{ data: ChatCompletionResponse; usage?: Partial<LlmUsageTotals> }> {
-        const resp = await this.fetchFn(`${this.config.llmBaseUrl}/chat/completions`, {
+        const model = String(body.model ?? '');
+        let reqBody = body;
+        if ('reasoning_effort' in body && this.unsupportedReasoningEffortModels.has(model)) {
+            reqBody = { ...body };
+            delete reqBody.reasoning_effort;
+        }
+
+        const send = (payload: Record<string, unknown>) => this.fetchFn(`${this.config.llmBaseUrl}/chat/completions`, {
             method: 'POST',
             headers: {
                 Authorization: `Bearer ${this.config.llmApiKey}`,
                 'Content-Type': 'application/json',
             },
-            body: JSON.stringify(body),
+            body: JSON.stringify(payload),
             signal: AbortSignal.timeout(60_000),
         });
+
+        let resp = await send(reqBody);
         if (!resp.ok) {
             const errText = await resp.text().catch(() => '');
-            throw new Error(`LLM HTTP ${resp.status}: ${errText.slice(0, 240)}`);
+            if (resp.status === 400 && 'reasoning_effort' in reqBody && errText.includes('reasoning_effort')) {
+                console.warn(`Model ${model} rejected reasoning_effort; retrying without it.`);
+                this.unsupportedReasoningEffortModels.add(model);
+                const retryBody = { ...reqBody };
+                delete retryBody.reasoning_effort;
+                reqBody = retryBody;
+                resp = await send(retryBody);
+                if (!resp.ok) {
+                    const retryErrText = await resp.text().catch(() => '');
+                    throw new Error(`LLM HTTP ${resp.status}: ${retryErrText.slice(0, 240)}`);
+                }
+            } else {
+                throw new Error(`LLM HTTP ${resp.status}: ${errText.slice(0, 240)}`);
+            }
         }
 
         const respCost = parseNum(resp.headers.get('x-litellm-response-cost')) ?? 0;
@@ -193,7 +217,8 @@ export class AgentEngine {
                         { role: 'user', content: parts.join('\n\n') },
                     ],
                     temperature: 0,
-                    max_tokens: 600,
+                    max_tokens: 350,
+                    ...(this.config.triageReasoningEffort ? { reasoning_effort: this.config.triageReasoningEffort } : {}),
                 },
                 'triage',
                 input.channelId,
@@ -250,6 +275,7 @@ export class AgentEngine {
                     ],
                     temperature: 0,
                     max_tokens: 200,
+                    ...(this.config.triageReasoningEffort ? { reasoning_effort: this.config.triageReasoningEffort } : {}),
                 },
                 'escalated_followup',
                 channelId,
@@ -345,12 +371,13 @@ export class AgentEngine {
             }
         }
 
-        let systemPrompt = buildAgentSystemPrompt();
+        const detailsMode = this.config.detailsMode ?? 'on_demand';
+        let systemPrompt = buildAgentSystemPrompt(detailsMode);
         if (input.deepSearch) systemPrompt += `\n${buildDeepSearchAddendum()}`;
 
         const messages: Array<Record<string, unknown>> = [{ role: 'system', content: systemPrompt }];
-        for (const item of (input.threadHistory ?? []).slice(-8)) {
-            if (item.content.trim()) messages.push({ role: item.role, content: item.content.slice(0, 2000) });
+        for (const item of (input.threadHistory ?? []).slice(-6)) {
+            if (item.content.trim()) messages.push({ role: item.role, content: item.content.slice(0, 1200) });
         }
 
         const planningNotes: string[] = [];
@@ -362,10 +389,23 @@ export class AgentEngine {
         if (triage?.suggestedQueries.length) planningNotes.push(`建議雙語搜尋詞：${triage.suggestedQueries.join(', ')}`);
         if (input.deepSearch) planningNotes.push('【請執行深度多來源重查：務必查閱官方文件正文與外部網頁】');
 
+        const evidenceParts: string[] = [];
+        let evidenceLen = 0;
+        const appendEvidence = (chunk: string) => {
+            if (!chunk.trim() || evidenceLen >= 10_000) return;
+            const remaining = 10_000 - evidenceLen;
+            const trimmed = chunk.slice(0, remaining);
+            evidenceParts.push(trimmed);
+            evidenceLen += trimmed.length + 2;
+        };
+
         let userPrompt = input.question;
         if (input.attachments) {
             const attCtx = attachmentAgentContext(input.attachments);
-            if (attCtx) userPrompt += `\n\n${attCtx}`;
+            if (attCtx) {
+                userPrompt += `\n\n${attCtx}`;
+                appendEvidence(attCtx.slice(0, 3000));
+            }
         }
         if (planningNotes.length) {
             userPrompt += `\n\n---\n（系統檢索規劃提示）\n${planningNotes.join('\n')}`;
@@ -404,19 +444,21 @@ export class AgentEngine {
             if (isLastRound) {
                 messages.push({
                     role: 'system',
-                    content: '工具呼叫輪數已達上限，請立刻根據以上實際查證到的所有資料，用台灣繁體中文與 Slack mrkdwn 產出完整、結構清楚的最終回答，並標註出處層級。',
+                    content: detailsMode === 'on_demand'
+                        ? '工具呼叫輪數已達上限，請立刻根據以上實際查證到的所有資料，用台灣繁體中文與 Slack mrkdwn 產出精簡重點摘要，並標註出處層級。'
+                        : '工具呼叫輪數已達上限，請立刻根據以上實際查證到的所有資料，用台灣繁體中文與 Slack mrkdwn 產出完整、結構清楚的最終回答，並標註出處層級。',
                 });
             }
+            // Keep tools in the schema on the final round and set tool_choice='none' so the prefix cache stays valid.
             const reqBody: Record<string, unknown> = {
                 model: this.config.llmMainModel,
                 messages,
                 temperature: 0.2,
-                max_tokens: 2600,
+                max_tokens: detailsMode === 'on_demand' ? 1200 : 2600,
+                tools: TOOL_SCHEMAS,
+                tool_choice: isLastRound ? 'none' : 'auto',
+                ...(this.config.agentReasoningEffort ? { reasoning_effort: this.config.agentReasoningEffort } : {}),
             };
-            if (!isLastRound) {
-                reqBody.tools = TOOL_SCHEMAS;
-                reqBody.tool_choice = 'auto';
-            }
 
             let callStage = stageLabel;
             let resp: ChatCompletionResponse;
@@ -438,12 +480,12 @@ export class AgentEngine {
                     } catch (retryErr) {
                         console.error('mention-qa LLM OCR-fallback request failed:', retryErr);
                         const msg = '抱歉，查詢過程中 AI 模型暫時無回應。請點擊「擴大搜尋」重試，或通知負責成員協助。';
-                        return { tier: 'search', answerText: msg, summaryText: msg, detailsText: '', citations: [...session.citationsByUrl.values()], toolsUsed: session.toolsUsed, shouldAutoEscalate: false, escalationReason: '', triage, usage: usageTotals.calls ? usageTotals : undefined };
+                        return { tier: 'search', answerText: msg, summaryText: msg, detailsText: '', citations: [...session.citationsByUrl.values()], toolsUsed: session.toolsUsed, shouldAutoEscalate: false, escalationReason: '', triage, usage: usageTotals.calls ? usageTotals : undefined, canExpandDetails: false };
                     }
                 } else {
                     console.error('mention-qa LLM request failed:', err);
                     const msg = '抱歉，查詢過程中 AI 模型暫時無回應。請點擊「擴大搜尋」重試，或通知負責成員協助。';
-                    return { tier: 'search', answerText: msg, summaryText: msg, detailsText: '', citations: [...session.citationsByUrl.values()], toolsUsed: session.toolsUsed, shouldAutoEscalate: false, escalationReason: '', triage, usage: usageTotals.calls ? usageTotals : undefined };
+                    return { tier: 'search', answerText: msg, summaryText: msg, detailsText: '', citations: [...session.citationsByUrl.values()], toolsUsed: session.toolsUsed, shouldAutoEscalate: false, escalationReason: '', triage, usage: usageTotals.calls ? usageTotals : undefined, canExpandDetails: false };
                 }
             }
 
@@ -453,11 +495,13 @@ export class AgentEngine {
                 messages.push({ role: 'assistant', content: msg?.content ?? '', tool_calls: toolCalls });
                 const outputs = await session.executeBatch(toolCalls);
                 for (const o of outputs) {
+                    const clipped = o.output.length > 4200 ? o.output.slice(0, 4200) : o.output;
+                    appendEvidence(`[${o.name}]\n${o.output.slice(0, 2500)}`);
                     messages.push({
                         role: 'tool',
                         tool_call_id: o.id,
                         name: o.name,
-                        content: o.output.length > 7000 ? o.output.slice(0, 7000) : o.output,
+                        content: clipped,
                     });
                 }
                 continue;
@@ -472,6 +516,7 @@ export class AgentEngine {
         }
         const citations = session.selectCitations(finalText, 10);
         const { summary, details } = splitSummaryAndDetails(finalText);
+        const evidenceContext = evidenceParts.join('\n\n').slice(0, 10_000);
         return {
             tier: 'search',
             answerText: summary || finalText,
@@ -483,6 +528,44 @@ export class AgentEngine {
             escalationReason: '',
             triage,
             usage: usageTotals.calls ? usageTotals : undefined,
+            evidenceContext,
+            canExpandDetails: true,
         };
+    }
+
+    async generateDetails(input: {
+        question: string;
+        summaryText: string;
+        evidenceContext: string;
+        citations: Citation[];
+        channelId?: string;
+        threadTs?: string;
+    }): Promise<string> {
+        const citeLines = input.citations.length
+            ? input.citations.map((c) => `- [${c.sourceType}] ${c.title}: ${c.url}`).join('\n')
+            : '（無外部連結引用）';
+        const userParts = [
+            `原始問題：\n${input.question || '（未記錄）'}`,
+            `已回覆的重點摘要：\n${input.summaryText || '（無）'}`,
+            input.evidenceContext.trim() ? `檢索證據節錄：\n${input.evidenceContext.slice(0, 10_000)}` : '',
+            `已驗證的參考連結（僅可引用以下網址）：\n${citeLines}`,
+        ].filter(Boolean);
+
+        const { data: resp } = await this.callChatCompletion(
+            {
+                model: this.config.llmMainModel,
+                messages: [
+                    { role: 'system', content: buildDetailsSystemPrompt() },
+                    { role: 'user', content: userParts.join('\n\n') },
+                ],
+                temperature: 0.2,
+                max_tokens: 2000,
+                ...(this.config.agentReasoningEffort ? { reasoning_effort: this.config.agentReasoningEffort } : {}),
+            },
+            'details',
+            input.channelId,
+            input.threadTs,
+        );
+        return sanitizeModelOutput((resp.choices?.[0]?.message?.content ?? '').trim());
     }
 }

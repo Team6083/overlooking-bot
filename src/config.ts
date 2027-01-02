@@ -4,6 +4,8 @@ config();
 import { getBoltLogLevel } from './utils/slack';
 
 export type RecheckAllowed = 'everyone' | 'admins' | 'owners';
+export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+export type DetailsMode = 'on_demand' | 'eager';
 
 export interface Config {
     slack: {
@@ -64,6 +66,9 @@ export type MentionQaConfig = {
     defaultTargets: string[];
     maxToolRounds: number;
     deepSearchMaxRounds: number;
+    detailsMode: DetailsMode;
+    triageReasoningEffort?: ReasoningEffort;
+    agentReasoningEffort?: ReasoningEffort;
     toolTimeoutMs: number;
     ocrTimeoutMs: number;
     dailySyncEnabled: boolean;
@@ -96,6 +101,27 @@ export function parseRecheckAllowed(raw: string | undefined): RecheckAllowed {
     if (!raw) return 'everyone';
     if (raw === 'everyone' || raw === 'admins' || raw === 'owners') return raw;
     throw new Error(`Env GOOGLE_DRIVE_RECHECK_ALLOWED must be "everyone", "admins" or "owners" (got ${JSON.stringify(raw)}).`);
+}
+
+const VALID_REASONING_EFFORTS = new Set<ReasoningEffort>(['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
+
+export function parseReasoningEffort(
+    raw: string | undefined,
+    fallback: ReasoningEffort,
+    name: string,
+): ReasoningEffort | undefined {
+    if (!raw) return fallback;
+    if (raw === 'off') return undefined;
+    if (VALID_REASONING_EFFORTS.has(raw as ReasoningEffort)) return raw as ReasoningEffort;
+    throw new Error(
+        `Env ${name} must be "none", "minimal", "low", "medium", "high", "xhigh" or "off" (got ${JSON.stringify(raw)}).`,
+    );
+}
+
+export function parseDetailsMode(raw: string | undefined): DetailsMode {
+    if (!raw) return 'on_demand';
+    if (raw === 'on_demand' || raw === 'eager') return raw;
+    throw new Error(`Env MENTION_QA_DETAILS_MODE must be "on_demand" or "eager" (got ${JSON.stringify(raw)}).`);
 }
 
 function required(name: string): string {
@@ -161,8 +187,11 @@ export function loadConfig(): Config {
             wikiSiteId: optional('MENTION_QA_WIKI_SITE_ID') ?? 'aac938dd-f733-4029-9386-b7814c761a7c',
             bambuWikiUrl: (optional('MENTION_QA_BAMBU_WIKI_URL') ?? 'https://wiki.bambulab.com').replace(/\/+$/, ''),
             defaultTargets: (optional('MENTION_QA_DEFAULT_TARGETS') ?? '').split(',').map((s) => s.trim()).filter(Boolean),
-            maxToolRounds: parseIntInRange(optional('MENTION_QA_MAX_TOOL_ROUNDS'), 5, 1, 15, 'MENTION_QA_MAX_TOOL_ROUNDS'),
-            deepSearchMaxRounds: parseIntInRange(optional('MENTION_QA_DEEP_SEARCH_MAX_ROUNDS'), 7, 1, 20, 'MENTION_QA_DEEP_SEARCH_MAX_ROUNDS'),
+            maxToolRounds: parseIntInRange(optional('MENTION_QA_MAX_TOOL_ROUNDS'), 4, 1, 15, 'MENTION_QA_MAX_TOOL_ROUNDS'),
+            deepSearchMaxRounds: parseIntInRange(optional('MENTION_QA_DEEP_SEARCH_MAX_ROUNDS'), 6, 1, 20, 'MENTION_QA_DEEP_SEARCH_MAX_ROUNDS'),
+            detailsMode: parseDetailsMode(optional('MENTION_QA_DETAILS_MODE')),
+            triageReasoningEffort: parseReasoningEffort(optional('MENTION_QA_TRIAGE_REASONING_EFFORT'), 'low', 'MENTION_QA_TRIAGE_REASONING_EFFORT'),
+            agentReasoningEffort: parseReasoningEffort(optional('MENTION_QA_AGENT_REASONING_EFFORT'), 'low', 'MENTION_QA_AGENT_REASONING_EFFORT'),
             toolTimeoutMs: parseIntInRange(optional('MENTION_QA_TOOL_TIMEOUT_MS'), 12000, 1000, 120000, 'MENTION_QA_TOOL_TIMEOUT_MS'),
             ocrTimeoutMs: parseIntInRange(optional('MENTION_QA_OCR_TIMEOUT_MS'), 35000, 1000, 180000, 'MENTION_QA_OCR_TIMEOUT_MS'),
             dailySyncEnabled: process.env.MENTION_QA_DAILY_SYNC_ENABLED !== 'false',

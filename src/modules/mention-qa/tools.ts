@@ -515,7 +515,7 @@ export class MentionQaTools {
 
         const cached = await this.store.getCachedDoc('cms_wiki_page', pageId);
         if (cached) {
-            const excerpt = extractFocusedExcerpt(cached.content, focus, 6000);
+            const excerpt = extractFocusedExcerpt(cached.content, focus, 3800);
             return {
                 content: `團隊 Wiki 頁面：${cached.title}\n網址：${cached.url}\n\n${excerpt}`,
                 citations: [{ title: cached.title, url: cached.url, sourceType: 'team_wiki', snippet: excerpt.slice(0, 160).replace(/\n/g, ' ') }],
@@ -553,7 +553,7 @@ export class MentionQaTools {
             content: fullText,
             ttlSeconds: WIKI_PAGE_TTL_SEC,
         });
-        const excerpt = extractFocusedExcerpt(fullText, focus, 6000);
+        const excerpt = extractFocusedExcerpt(fullText, focus, 3800);
         return {
             content: `團隊 Wiki 頁面：${title}\n網址：${pageUrl}\n\n${excerpt}`,
             citations: [{ title, url: pageUrl, sourceType: 'team_wiki', snippet: excerpt.slice(0, 160).replace(/\n/g, ' ') }],
@@ -684,7 +684,7 @@ export class MentionQaTools {
         const url = `${this.config.bambuWikiUrl}/${locale}/${cleanPath}`;
         const cached = await this.store.getCachedDoc('bambu_wiki', cacheKey);
         if (cached) {
-            const excerpt = extractFocusedExcerpt(cached.content, focus, 6000);
+            const excerpt = extractFocusedExcerpt(cached.content, focus, 3800);
             return {
                 content: `Bambu Lab Wiki 頁面：${cached.title}\n網址：${url}\n\n${excerpt}`,
                 citations: [{ title: `Bambu Wiki: ${cached.title}`, url, sourceType: 'official_doc', snippet: excerpt.slice(0, 160).replace(/\n/g, ' ') }],
@@ -706,7 +706,7 @@ export class MentionQaTools {
             content: markdown,
             ttlSeconds: OFFICIAL_DOC_TTL_SEC,
         });
-        const excerpt = extractFocusedExcerpt(markdown, focus, 6000);
+        const excerpt = extractFocusedExcerpt(markdown, focus, 3800);
         return {
             content: `Bambu Lab Wiki 頁面：${title}\n網址：${url}\n\n${excerpt}`,
             citations: [{ title: `Bambu Wiki: ${title}`, url, sourceType: 'official_doc', snippet: excerpt.slice(0, 160).replace(/\n/g, ' ') }],
@@ -874,7 +874,7 @@ export class MentionQaTools {
 
         const cached = await this.store.getCachedDoc('official_doc', cleanUrl);
         if (cached) {
-            const excerpt = extractFocusedExcerpt(cached.content, focus, 6000);
+            const excerpt = extractFocusedExcerpt(cached.content, focus, 3800);
             return {
                 content: `官方文件：${cached.title}\n網址：${cleanUrl}\n\n${excerpt}`,
                 citations: [{ title: cached.title, url: cleanUrl, sourceType: 'official_doc', snippet: excerpt.slice(0, 160).replace(/\n/g, ' ') }],
@@ -894,7 +894,7 @@ export class MentionQaTools {
                 }
                 const content = parts.join('\n');
                 await this.store.setCachedDoc({ source: 'official_doc', docKey: cleanUrl, title: `Chief Delphi: ${title}`, url: cleanUrl, content, ttlSeconds: OFFICIAL_DOC_TTL_SEC });
-                const excerpt = extractFocusedExcerpt(content, focus, 6000);
+                const excerpt = extractFocusedExcerpt(content, focus, 3800);
                 return {
                     content: `Chief Delphi 討論串：${title}\n網址：${cleanUrl}\n\n${excerpt}`,
                     citations: [{ title: `Chief Delphi: ${title}`, url: cleanUrl, sourceType: 'official_doc', snippet: excerpt.slice(0, 160).replace(/\n/g, ' ') }],
@@ -938,7 +938,7 @@ export class MentionQaTools {
         const title = extractTitle(html, cleanUrl);
         const markdown = htmlFragmentToMarkdown(mainHtmlSection(html));
         await this.store.setCachedDoc({ source: 'official_doc', docKey: cleanUrl, title, url: cleanUrl, content: markdown, ttlSeconds: OFFICIAL_DOC_TTL_SEC });
-        const excerpt = extractFocusedExcerpt(markdown, focus, 6000);
+        const excerpt = extractFocusedExcerpt(markdown, focus, 3800);
         return {
             content: `官方文件：${title}\n網址：${cleanUrl}\n\n${excerpt}`,
             citations: [{ title, url: cleanUrl, sourceType: 'official_doc', snippet: excerpt.slice(0, 160).replace(/\n/g, ' ') }],

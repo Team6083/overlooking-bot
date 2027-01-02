@@ -68,6 +68,8 @@ export interface AgentResult {
     escalationReason: string;
     triage?: TriageDecision;
     usage?: Partial<LlmUsageTotals>;
+    evidenceContext?: string;
+    canExpandDetails?: boolean;
 }
 
 export type AttachmentKind = 'image' | 'pdf' | 'text' | 'unsupported';
@@ -167,6 +169,7 @@ export interface MentionQaReplyDoc {
     summaryText: string;
     detailsText: string;
     citations: Citation[];
+    evidenceContext?: string;
     createdAt: Date;
 }
 
