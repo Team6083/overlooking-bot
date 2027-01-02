@@ -9,6 +9,7 @@ import { GoogleDriveCheckModule } from './modules/google-drive/handler';
 import { GoogleDriveRecheckModule } from './modules/google-drive/recheck';
 import { startHttpServer } from './web/server';
 import { WebhookRelayModule } from './modules/webhook-relay';
+import { MentionQaModule } from './modules/mention-qa';
 
 (async () => {
     const config = loadConfig();
@@ -50,6 +51,17 @@ import { WebhookRelayModule } from './modules/webhook-relay';
             { botToken: config.slack.botToken, publicBaseUrl: config.webhookRelay.publicBaseUrl },
         );
         await webhookRelayModule.init(app, appHomeModule);
+    }
+
+    let mentionQaModule: MentionQaModule | undefined;
+    if (config.mentionQa.enabled) {
+        mentionQaModule = new MentionQaModule(
+            app,
+            appHomeModule,
+            collections,
+            config.mentionQa,
+        );
+        await mentionQaModule.init();
     }
 
     if (config.features.useReactionCheck) {
@@ -118,6 +130,7 @@ import { WebhookRelayModule } from './modules/webhook-relay';
 
     const shutdown = async () => {
         console.log('Shutting down...');
+        mentionQaModule?.stop();
         await new Promise<void>((resolve) => (httpServer ? httpServer.close(() => resolve()) : resolve()));
         await app.stop();
         await dbClient.close();

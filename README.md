@@ -11,6 +11,7 @@ A Slack workspace bot for archiving and oversight, built on [Bolt for JavaScript
 | **Reaction Check** | Message shortcut `reaction_check` that lists who has not reacted to that message, among the people it mentions (or all workspace members if it mentions nobody). | `USE_REACTION_CHECK=true` |
 | **Google Drive compliance check** | Finds Google Drive / Docs links in messages and checks their sharing settings (public or domain-wide) and location (an approved Shared Drive or folder). Sends the result to the poster as an ephemeral message, and optionally to an audit channel, where reports can be rechecked. | `USE_GOOGLE_DRIVE_CHECK=true` |
 | **Webhook relay** | A stand-in for Slack incoming webhooks: external systems POST Slack-webhook payloads to the bot, which posts them, so they do not use up app slots. Workspace owners create, edit, disable, rotate and delete webhooks from the App Home. | `USE_WEBHOOK_RELAY=true` |
+| **Mention Q&A** | Agentic multi-source Q&A when configured members (or the bot itself) are mentioned. Searches CMS Robotics Wiki, Bambu Lab Wiki, FRC docs and public web pages, reads image/PDF/text attachments (via multimodal vision or OCR), posts a concise Traditional Chinese summary with expandable details and escalation buttons, syncs the wiki catalog daily, and gives workspace admins token/budget stats and a master on/off switch in the App Home. | `USE_MENTION_QA=true` |
 | **REST API** | Read-only API over the stored messages and Drive check records. | Setting `API_KEY` |
 
 ## Requirements
@@ -20,7 +21,7 @@ A Slack workspace bot for archiving and oversight, built on [Bolt for JavaScript
 - A Slack app with Socket Mode turned on, and:
   - a bot token (`xoxb-`)
   - an app-level token (`xapp-`) with `connections:write`
-  - bot scopes including `reactions:write` (status reactions on audit reports), `users:read.email` (the webhook relay's email mentions), optionally `usergroups:read` (user group mentions in the reaction check; skipped without it), `channels:read` / `groups:read` (channel members, for `@channel` in the reaction check) and the ones the modules already use
+  - bot scopes including `reactions:write` (status reactions on audit reports and Mention Q&A), `users:read.email` (the webhook relay's email mentions), optionally `usergroups:read` (user group mentions in the reaction check; skipped without it), optionally `files:read` (reading image/PDF/text attachments in Mention Q&A; skipped with a notice without it), `channels:read` / `groups:read` (channel members, for `@channel` in the reaction check) and the ones the modules already use
   - a user token (`xoxp-`), used to delete the bot's join messages and to invite the bot into channels
 - Optional: a Google service account with read-only Drive access
 
@@ -147,6 +148,36 @@ The REST API and the webhook relay share one HTTP server. It starts only when at
 | `USE_WEBHOOK_RELAY` | `false` | Turn the module on |
 | `WEBHOOK_PUBLIC_BASE_URL` | — | Public HTTPS URL that reaches `LISTEN_ADDR`, used to show full webhook URLs in the App Home (required when the relay is on) |
 
+### Mention Q&A
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `USE_MENTION_QA` | `false` | Turn the module on |
+| `MENTION_QA_LLM_API_KEY` | `LLM_API_KEY` | Bearer API key for the OpenAI-compatible LLM/OCR endpoint (required when the module is on) |
+| `MENTION_QA_LLM_BASE_URL` | `https://llm.winlab.tw/v1` | OpenAI-compatible base URL |
+| `MENTION_QA_LLM_MAIN_MODEL` | `qwen4-35b-a3b-fp8` | Main tool-calling / vision model |
+| `MENTION_QA_LLM_FAST_MODEL` | `qwen3.8-flash-next` | Fast triage & follow-up classifier model |
+| `MENTION_QA_LLM_OCR_MODEL` | `mineru-standard` | OCR model called via `/v1/ocr` for PDFs and image OCR fallback |
+| `MENTION_QA_WIKI_URL` | `https://wiki.cmsrobotics.org` | Team Wiki base URL |
+| `MENTION_QA_WIKI_TOKEN` | `WIKI_CMSROBOTICS_TOKEN` | Optional Bearer token for private Wiki reads |
+| `MENTION_QA_WIKI_SITE_ID` | `aac938dd-f733-4029-9386-b7814c761a7c` | Team Wiki site ID |
+| `MENTION_QA_BAMBU_WIKI_URL` | `https://wiki.bambulab.com` | Bambu Lab Wiki base URL |
+| `MENTION_QA_DEFAULT_TARGETS` | — | Comma-separated Slack user IDs seeded into `mentionQaConfig` when no list exists yet |
+| `MENTION_QA_MAX_TOOL_ROUNDS` | `4` | Maximum tool-calling rounds for normal questions (`1`–`15`) |
+| `MENTION_QA_DEEP_SEARCH_MAX_ROUNDS` | `6` | Maximum tool-calling rounds for "擴大搜尋" (`1`–`20`) |
+| `MENTION_QA_DETAILS_MODE` | `on_demand` | `on_demand` generates expandable details only when clicked (saves output tokens); `eager` generates both parts upfront |
+| `MENTION_QA_TRIAGE_REASONING_EFFORT` | `none` | Reasoning effort for triage/follow-up (`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `off`; auto-falls back `none`/`minimal` → `low` → omitted on HTTP 400) |
+| `MENTION_QA_AGENT_REASONING_EFFORT` | `low` | Reasoning effort for agent calls (`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `off`; auto-omitted on HTTP 400) |
+| `MENTION_QA_DETAILS_REASONING_EFFORT` | `none` | Reasoning effort for on-demand "查看詳細資訊" calls (`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `off`; auto-falls back `none`/`minimal` → `low` → omitted on HTTP 400) |
+| `MENTION_QA_TOOL_TIMEOUT_MS` | `12000` | Per-tool HTTP timeout in ms (`1000`–`120000`) |
+| `MENTION_QA_OCR_TIMEOUT_MS` | `35000` | OCR HTTP timeout in ms (`1000`–`180000`) |
+| `MENTION_QA_DAILY_SYNC_ENABLED` | `true` | Enable scheduled daily Wiki catalog sync |
+| `MENTION_QA_DAILY_SYNC_HOUR` | `4` | Daily sync hour (`0`–`23`) |
+| `MENTION_QA_DAILY_SYNC_MINUTE` | `0` | Daily sync minute (`0`–`59`) |
+| `MENTION_QA_DAILY_SYNC_TIMEZONE` | `Asia/Taipei` | IANA time zone for daily sync and "today" token stats |
+
+Google Drive runtime search is intentionally disabled in this module for privacy. Enabling the optional `files:read` bot scope allows downloading Slack attachments (images, PDFs via OCR, and text/log/source files); without it, the bot posts a clear notice instead of failing silently.
+
 ## REST API
 
 All routes live under `/api/v1` and need the bearer token. The full contract is [`api/openapi.yaml`](api/openapi.yaml) (OpenAPI 3.1), generated from `src/web/schemas.ts`; run `npm run openapi` after changing the schemas (`npm test` fails while the file is stale).
@@ -225,6 +256,7 @@ src/
 ├── modules/
 │   ├── app-home/
 │   ├── google-drive/
+│   ├── mention-qa/
 │   ├── reaction-check/
 │   ├── slack-storage/
 │   └── webhook-relay/
@@ -242,3 +274,9 @@ src/
 | `deletedMessages` | `message_deleted` events |
 | `driveComplianceJobs` | Drive check records |
 | `webhooks` | Webhook settings (secrets are stored only as hashes) |
+| `mentionQaThreads` | Active/escalated Mention Q&A thread states |
+| `mentionQaReplies` | Stored Q&A replies (question, summary, expandable details and citations) |
+| `mentionQaConfig` | Reply-on-behalf target list, master bot switch, sync stats and LLM budget snapshot |
+| `mentionQaFeedback` | Mention Q&A reply, detail-expand, deep-search and escalation logs |
+| `mentionQaUsage` | Per-call LLM token and OCR page usage logs |
+| `mentionQaCache` | TTL-cached Wiki / official doc pages |
