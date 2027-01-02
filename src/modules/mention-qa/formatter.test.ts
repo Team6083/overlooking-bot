@@ -62,7 +62,38 @@ describe('mention-qa formatter', () => {
         const out = markdownToSlackMrkdwn(input);
         assert.equal(
             out,
-            '*檢查步驟*\n\n請參考 <https://docs.example.com/a|官方文件> 並確認 *流量比例* 與 *溫度*。\n`[keep](https://x)`',
+            '*檢查步驟*\n\n請參考 <https://docs.example.com/a|官方文件> 並確認 *流量比例* 與 *溫度* 。\n`[keep](https://x)`',
+        );
+    });
+
+    it('strips horizontal rules and spaces Slack bold spans near CJK or full-width punctuation without breaking math or bullets', () => {
+        const input = [
+            '第一段',
+            '---',
+            '***',
+            '___',
+            '「**確認連線正常**」',
+            '裝置*無法完成認證*，通常',
+            '* 項目一',
+            '2*3 + 4*5',
+            '```',
+            '---',
+            '```',
+        ].join('\n');
+        const out = markdownToSlackMrkdwn(input);
+        assert.equal(
+            out,
+            [
+                '第一段',
+                '',
+                '「 *確認連線正常* 」',
+                '裝置 *無法完成認證* ，通常',
+                '* 項目一',
+                '2*3 + 4*5',
+                '```',
+                '---',
+                '```',
+            ].join('\n'),
         );
     });
 

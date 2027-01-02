@@ -77,6 +77,7 @@ export function matchesExplicitEscalate(text: string): boolean {
 
 interface ChatCompletionResponse {
     choices?: Array<{
+        finish_reason?: string | null;
         message?: {
             content?: string | null;
             tool_calls?: OpenAiToolCall[];
@@ -112,9 +113,11 @@ export class AgentEngine {
         threadTs = '',
     ): Promise<{ data: ChatCompletionResponse; usage?: Partial<LlmUsageTotals> }> {
         const model = String(body.model ?? '');
+        const requestedEffort = 'reasoning_effort' in body ? String(body.reasoning_effort) : '';
+        const fallbackKey = requestedEffort ? `${model}|${requestedEffort}` : '';
         let reqBody = body;
-        if ('reasoning_effort' in body && this.reasoningEffortFallbackByModel.has(model)) {
-            const mapped = this.reasoningEffortFallbackByModel.get(model);
+        if (fallbackKey && this.reasoningEffortFallbackByModel.has(fallbackKey)) {
+            const mapped = this.reasoningEffortFallbackByModel.get(fallbackKey);
             reqBody = { ...body };
             if (mapped === null) delete reqBody.reasoning_effort;
             else reqBody.reasoning_effort = mapped;
@@ -138,11 +141,11 @@ export class AgentEngine {
                 const retryBody = { ...reqBody };
                 if (cur === 'none' || cur === 'minimal') {
                     console.warn(`Model ${model} rejected reasoning_effort=${cur}; retrying with low.`);
-                    this.reasoningEffortFallbackByModel.set(model, 'low');
+                    if (fallbackKey) this.reasoningEffortFallbackByModel.set(fallbackKey, 'low');
                     retryBody.reasoning_effort = 'low';
                 } else {
                     console.warn(`Model ${model} rejected reasoning_effort=${cur}; retrying without it.`);
-                    this.reasoningEffortFallbackByModel.set(model, null);
+                    if (fallbackKey) this.reasoningEffortFallbackByModel.set(fallbackKey, null);
                     delete retryBody.reasoning_effort;
                 }
                 reqBody = retryBody;
@@ -463,7 +466,7 @@ export class AgentEngine {
                 model: this.config.llmMainModel,
                 messages,
                 temperature: 0.2,
-                max_tokens: detailsMode === 'on_demand' ? 900 : 2600,
+                max_tokens: detailsMode === 'on_demand' ? 1100 : 2600,
                 tools: TOOL_SCHEMAS,
                 tool_choice: isLastRound ? 'none' : 'auto',
                 ...(this.config.agentReasoningEffort ? { reasoning_effort: this.config.agentReasoningEffort } : {}),
@@ -561,21 +564,65 @@ export class AgentEngine {
             `已驗證的參考連結（僅可引用以下網址）：\n${citeLines}`,
         ].filter(Boolean);
 
+        const systemPrompt = buildDetailsSystemPrompt();
+        const userContent = userParts.join('\n\n');
+        const reasoningParam = this.config.detailsReasoningEffort
+            ? { reasoning_effort: this.config.detailsReasoningEffort }
+            : {};
+
         const { data: resp } = await this.callChatCompletion(
             {
                 model: this.config.llmMainModel,
                 messages: [
-                    { role: 'system', content: buildDetailsSystemPrompt() },
-                    { role: 'user', content: userParts.join('\n\n') },
+                    { role: 'system', content: systemPrompt },
+                    { role: 'user', content: userContent },
                 ],
                 temperature: 0.2,
-                max_tokens: 2000,
-                ...(this.config.agentReasoningEffort ? { reasoning_effort: this.config.agentReasoningEffort } : {}),
+                max_tokens: 3500,
+                ...reasoningParam,
             },
             'details',
             input.channelId,
             input.threadTs,
         );
-        return sanitizeModelOutput((resp.choices?.[0]?.message?.content ?? '').trim());
+        const firstChoice = resp.choices?.[0];
+        let text = sanitizeModelOutput((firstChoice?.message?.content ?? '').trim());
+        if (text && firstChoice?.finish_reason === 'length') {
+            let truncated = true;
+            try {
+                const { data: contResp } = await this.callChatCompletion(
+                    {
+                        model: this.config.llmMainModel,
+                        messages: [
+                            { role: 'system', content: systemPrompt },
+                            { role: 'user', content: userContent },
+                            { role: 'assistant', content: text },
+                            { role: 'user', content: '上一則輸出因長度上限被截斷，請從斷點處無縫接著寫完剩餘內容（不要重複已寫過的部分），並在結尾收尾完整。' },
+                        ],
+                        temperature: 0.2,
+                        max_tokens: 1500,
+                        ...reasoningParam,
+                    },
+                    'details_continue',
+                    input.channelId,
+                    input.threadTs,
+                );
+                const contChoice = contResp.choices?.[0];
+                const contText = sanitizeModelOutput((contChoice?.message?.content ?? '').trim());
+                if (contText) {
+                    const joiner = text.endsWith('\n') || contText.startsWith('\n')
+                        ? ''
+                        : (/^(?:#|[-*•]|\d+\.)/.test(contText) ? '\n' : '');
+                    text = `${text}${joiner}${contText}`.trim();
+                    truncated = contChoice?.finish_reason === 'length';
+                }
+            } catch (err) {
+                console.warn('mention-qa details continuation failed:', err);
+            }
+            if (truncated) {
+                text += '\n\n_（內容較長已達單次輸出上限；若需針對特定步驟深入展開，請直接在討論串追問）_';
+            }
+        }
+        return text;
     }
 }

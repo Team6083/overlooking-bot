@@ -111,6 +111,10 @@ export function toTraditionalTw(text: string): string {
         .join('');
 }
 
+const MD_HR_RE = /^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$/gm;
+const CJK_OR_FW_RE = /[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]/;
+const SLACK_BOLD_SPAN_RE = /\*([^\s*](?:[^*\n]*?[^\s*])?)\*/g;
+
 /** Convert common Markdown formatting into Slack mrkdwn while protecting code spans. */
 export function markdownToSlackMrkdwn(text: string): string {
     if (!text) return '';
@@ -119,10 +123,18 @@ export function markdownToSlackMrkdwn(text: string): string {
         .map((part, idx) => {
             if (idx % 2 === 1) return part;
             return part
+                .replace(MD_HR_RE, '')
                 .replace(MD_LINK_RE, '<$2|$1>')
                 .replace(MD_HEADING_RE, (_m, heading: string) => `*${heading.replace(/^[*\s]+|[*\s]+$/g, '')}*`)
                 .replace(MD_BOLD_RE, '*$1*')
                 .replace(MD_DOUBLE_UNDER_RE, '*$1*')
+                .replace(SLACK_BOLD_SPAN_RE, (match, _inner: string, offset: number, str: string) => {
+                    const prev = offset > 0 ? str[offset - 1] : '';
+                    const next = offset + match.length < str.length ? str[offset + match.length] : '';
+                    const padBefore = prev && CJK_OR_FW_RE.test(prev) ? ' ' : '';
+                    const padAfter = next && CJK_OR_FW_RE.test(next) ? ' ' : '';
+                    return `${padBefore}${match}${padAfter}`;
+                })
                 .replace(/\n{3,}/g, '\n\n');
         })
         .join('')
@@ -230,8 +242,8 @@ function buildCitationContextText(citations: Citation[], tier: string): string {
     }
 
     const lines: string[] = [];
-    if (teamCites.length) lines.push(`:books: *團隊資料*：${teamCites.slice(0, 6).join(' · ')}`);
-    if (extCites.length) lines.push(`:globe_with_meridians: *官方／外部資料*：${extCites.slice(0, 6).join(' · ')}`);
+    if (teamCites.length) lines.push(`:books: *團隊資料：* ${teamCites.slice(0, 6).join(' · ')}`);
+    if (extCites.length) lines.push(`:globe_with_meridians: *官方／外部資料：* ${extCites.slice(0, 6).join(' · ')}`);
     if (tier === 'escalate_realtime') {
         lines.push(':robot_face: 此問題涉及團隊即時狀態／審批，已先附上相關 SOP 並通知本人；若想再讓 AI 追查，可直接 `@` 我或點擊下方按鈕。');
     } else if (tier === 'details') {

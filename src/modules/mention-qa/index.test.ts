@@ -37,6 +37,7 @@ function makeConfig(overrides: Partial<MentionQaConfig> = {}): MentionQaConfig {
         detailsMode: 'on_demand',
         triageReasoningEffort: 'low',
         agentReasoningEffort: 'low',
+        detailsReasoningEffort: 'none',
         toolTimeoutMs: 5000,
         ocrTimeoutMs: 5000,
         dailySyncEnabled: false,
@@ -835,7 +836,7 @@ describe('mention-qa MentionQaModule', () => {
         assert.equal(bodies[1].tool_choice, 'none');
         assert.ok(Array.isArray(bodies[1].tools) && bodies[1].tools.length > 0);
         assert.equal(bodies[0].reasoning_effort, 'low');
-        assert.equal(bodies[0].max_tokens, 900);
+        assert.equal(bodies[0].max_tokens, 1100);
         assert.equal(res.canExpandDetails, true);
         assert.equal(res.detailsText, '');
         assert.match(res.evidenceContext ?? '', /0\.95/);
@@ -1046,5 +1047,69 @@ describe('mention-qa MentionQaModule', () => {
         for (const bad of ['｜*', '｜`', '：`', '（`', '，`']) {
             assert.equal(combined.includes(bad), false, `Found unspaced mrkdwn collision: ${bad}`);
         }
+    });
+
+    it('uses detailsReasoningEffort=none, max_tokens=3500, and continues once on finish_reason=length', async () => {
+        const { store, usage } = makeFakeStore();
+        const cfg = makeConfig({ agentReasoningEffort: 'low', detailsReasoningEffort: 'none' });
+        const sentBodies: Array<Record<string, unknown>> = [];
+        let callIndex = 0;
+        const responses = [
+            { content: '第一部分步驟：確認網路', finishReason: 'length' },
+            { content: '與 MQTT 狀態正常。', finishReason: 'stop' },
+            { content: '另一題前半段', finishReason: 'length' },
+            { content: '依然未寫完的後半段', finishReason: 'length' },
+        ];
+        const engine = new AgentEngine(
+            cfg,
+            makeFakeTools(),
+            new SlackAttachmentProcessor({
+                slackBotToken: 'xoxb',
+                llmBaseUrl: cfg.llmBaseUrl,
+                llmApiKey: cfg.llmApiKey,
+                llmOcrModel: cfg.llmOcrModel,
+                ocrTimeoutMs: 5000,
+                store,
+            }),
+            store,
+            (async (_url: string | URL | Request, init?: RequestInit) => {
+                const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+                sentBodies.push(body);
+                const r = responses[callIndex++];
+                return new Response(
+                    JSON.stringify({
+                        choices: [{ finish_reason: r.finishReason, message: { content: r.content } }],
+                        usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
+                    }),
+                    { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+            }) as typeof fetch,
+        );
+
+        const stitched = await engine.generateDetails({
+            question: '送件卡 0%',
+            summaryText: '*結論：* 網路限制。',
+            evidenceContext: 'eduroam 802.1X',
+            citations: [{ title: 'Wiki', url: 'https://wiki.cmsrobotics.org/it-team/networking', sourceType: 'team_wiki' }],
+        });
+        assert.equal(stitched, '第一部分步驟：確認網路與 MQTT 狀態正常。');
+        assert.equal(sentBodies[0].reasoning_effort, 'none');
+        assert.equal(sentBodies[0].max_tokens, 3500);
+        assert.equal(sentBodies[1].reasoning_effort, 'none');
+        assert.equal(sentBodies[1].max_tokens, 1500);
+        const contMsgs = sentBodies[1].messages as Array<{ role: string; content: string }>;
+        assert.equal(contMsgs[2].role, 'assistant');
+        assert.equal(contMsgs[2].content, '第一部分步驟：確認網路');
+        assert.deepEqual([...usage.docs.values()].map((d) => d.stage), ['details', 'details_continue']);
+
+        const stillTruncated = await engine.generateDetails({
+            question: '超長問題',
+            summaryText: '*結論：* 摘要。',
+            evidenceContext: '證據',
+            citations: [],
+        });
+        assert.equal(sentBodies.length, 4);
+        assert.match(stillTruncated, /^另一題前半段依然未寫完的後半段/);
+        assert.match(stillTruncated, /內容較長已達單次輸出上限/);
     });
 });
