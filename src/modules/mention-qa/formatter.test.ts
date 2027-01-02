@@ -9,6 +9,7 @@ import {
     sanitizeModelOutput,
     splitSlackSections,
     splitSummaryAndDetails,
+    stripDuplicateDetailsHint,
     toSimplifiedCn,
     toTraditionalTw,
 } from './formatter';
@@ -78,6 +79,13 @@ describe('mention-qa formatter', () => {
         const fallback = splitSummaryAndDetails(longBody, 200);
         assert.match(fallback.summary, /查看詳細資訊/);
         assert.equal(fallback.details, longBody);
+
+        const noFallback = splitSummaryAndDetails(longBody, 200, false);
+        assert.equal(noFallback.summary, longBody);
+        assert.equal(noFallback.details, '');
+
+        const stripped = stripDuplicateDetailsHint('重點摘要\n\n_（完整內容請點下方「📖 查看詳細資訊」）_\n');
+        assert.equal(stripped, '重點摘要');
     });
 
     it('splits long Slack sections under maxLen', () => {

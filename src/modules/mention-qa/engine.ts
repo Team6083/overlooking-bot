@@ -1,6 +1,6 @@
-import type { MentionQaConfig } from '../../config';
+import type { MentionQaConfig, ReasoningEffort } from '../../config';
 import { attachmentAgentContext, attachmentTriageSummary, SlackAttachmentProcessor } from './attachments';
-import { sanitizeModelOutput, splitSummaryAndDetails } from './formatter';
+import { sanitizeModelOutput, splitSummaryAndDetails, stripDuplicateDetailsHint } from './formatter';
 import { buildAgentSystemPrompt, buildDeepSearchAddendum, buildDetailsSystemPrompt, ESCALATED_FOLLOWUP_PROMPT, TRIAGE_SYSTEM_PROMPT } from './prompts';
 import type { MentionQaStore } from './store';
 import { MentionQaTools, TOOL_SCHEMAS } from './tools';
@@ -93,7 +93,7 @@ interface ChatCompletionResponse {
 
 export class AgentEngine {
     private fetchFn: typeof fetch;
-    private unsupportedReasoningEffortModels = new Set<string>();
+    private reasoningEffortFallbackByModel = new Map<string, ReasoningEffort | null>();
 
     constructor(
         private config: MentionQaConfig,
@@ -113,9 +113,11 @@ export class AgentEngine {
     ): Promise<{ data: ChatCompletionResponse; usage?: Partial<LlmUsageTotals> }> {
         const model = String(body.model ?? '');
         let reqBody = body;
-        if ('reasoning_effort' in body && this.unsupportedReasoningEffortModels.has(model)) {
+        if ('reasoning_effort' in body && this.reasoningEffortFallbackByModel.has(model)) {
+            const mapped = this.reasoningEffortFallbackByModel.get(model);
             reqBody = { ...body };
-            delete reqBody.reasoning_effort;
+            if (mapped === null) delete reqBody.reasoning_effort;
+            else reqBody.reasoning_effort = mapped;
         }
 
         const send = (payload: Record<string, unknown>) => this.fetchFn(`${this.config.llmBaseUrl}/chat/completions`, {
@@ -129,22 +131,29 @@ export class AgentEngine {
         });
 
         let resp = await send(reqBody);
-        if (!resp.ok) {
+        for (let attempt = 0; !resp.ok && attempt < 2; attempt++) {
             const errText = await resp.text().catch(() => '');
             if (resp.status === 400 && 'reasoning_effort' in reqBody && errText.includes('reasoning_effort')) {
-                console.warn(`Model ${model} rejected reasoning_effort; retrying without it.`);
-                this.unsupportedReasoningEffortModels.add(model);
+                const cur = String(reqBody.reasoning_effort);
                 const retryBody = { ...reqBody };
-                delete retryBody.reasoning_effort;
+                if (cur === 'none' || cur === 'minimal') {
+                    console.warn(`Model ${model} rejected reasoning_effort=${cur}; retrying with low.`);
+                    this.reasoningEffortFallbackByModel.set(model, 'low');
+                    retryBody.reasoning_effort = 'low';
+                } else {
+                    console.warn(`Model ${model} rejected reasoning_effort=${cur}; retrying without it.`);
+                    this.reasoningEffortFallbackByModel.set(model, null);
+                    delete retryBody.reasoning_effort;
+                }
                 reqBody = retryBody;
                 resp = await send(retryBody);
-                if (!resp.ok) {
-                    const retryErrText = await resp.text().catch(() => '');
-                    throw new Error(`LLM HTTP ${resp.status}: ${retryErrText.slice(0, 240)}`);
-                }
-            } else {
-                throw new Error(`LLM HTTP ${resp.status}: ${errText.slice(0, 240)}`);
+                continue;
             }
+            throw new Error(`LLM HTTP ${resp.status}: ${errText.slice(0, 240)}`);
+        }
+        if (!resp.ok) {
+            const errText = await resp.text().catch(() => '');
+            throw new Error(`LLM HTTP ${resp.status}: ${errText.slice(0, 240)}`);
         }
 
         const respCost = parseNum(resp.headers.get('x-litellm-response-cost')) ?? 0;
@@ -217,7 +226,7 @@ export class AgentEngine {
                         { role: 'user', content: parts.join('\n\n') },
                     ],
                     temperature: 0,
-                    max_tokens: 350,
+                    max_tokens: 450,
                     ...(this.config.triageReasoningEffort ? { reasoning_effort: this.config.triageReasoningEffort } : {}),
                 },
                 'triage',
@@ -445,7 +454,7 @@ export class AgentEngine {
                 messages.push({
                     role: 'system',
                     content: detailsMode === 'on_demand'
-                        ? '工具呼叫輪數已達上限，請立刻根據以上實際查證到的所有資料，用台灣繁體中文與 Slack mrkdwn 產出精簡重點摘要，並標註出處層級。'
+                        ? '工具呼叫輪數已達上限，請立刻根據以上查證資料，嚴格依照「*結論：*（1～2 句）＋換行後的 `*重點：*` 精簡條列（每點 1 行，不含詳細步驟與長篇說明）」輸出台灣繁體中文摘要，並標註出處層級。'
                         : '工具呼叫輪數已達上限，請立刻根據以上實際查證到的所有資料，用台灣繁體中文與 Slack mrkdwn 產出完整、結構清楚的最終回答，並標註出處層級。',
                 });
             }
@@ -454,7 +463,7 @@ export class AgentEngine {
                 model: this.config.llmMainModel,
                 messages,
                 temperature: 0.2,
-                max_tokens: detailsMode === 'on_demand' ? 1200 : 2600,
+                max_tokens: detailsMode === 'on_demand' ? 900 : 2600,
                 tools: TOOL_SCHEMAS,
                 tool_choice: isLastRound ? 'none' : 'auto',
                 ...(this.config.agentReasoningEffort ? { reasoning_effort: this.config.agentReasoningEffort } : {}),
@@ -514,13 +523,14 @@ export class AgentEngine {
         if (!finalText) {
             finalText = '我已嘗試檢索相關來源，但暫時沒能產生完整回答。建議點擊「擴大搜尋」或通知負責成員協助確認。';
         }
-        const citations = session.selectCitations(finalText, 10);
-        const { summary, details } = splitSummaryAndDetails(finalText);
+        const cleanedFinal = stripDuplicateDetailsHint(finalText);
+        const citations = session.selectCitations(cleanedFinal, 10);
+        const { summary, details } = splitSummaryAndDetails(cleanedFinal, 550, detailsMode !== 'on_demand');
         const evidenceContext = evidenceParts.join('\n\n').slice(0, 10_000);
         return {
             tier: 'search',
-            answerText: summary || finalText,
-            summaryText: summary || finalText,
+            answerText: summary || cleanedFinal,
+            summaryText: summary || cleanedFinal,
             detailsText: details,
             citations,
             toolsUsed: session.toolsUsed,

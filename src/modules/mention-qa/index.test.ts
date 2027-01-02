@@ -835,12 +835,44 @@ describe('mention-qa MentionQaModule', () => {
         assert.equal(bodies[1].tool_choice, 'none');
         assert.ok(Array.isArray(bodies[1].tools) && bodies[1].tools.length > 0);
         assert.equal(bodies[0].reasoning_effort, 'low');
-        assert.equal(bodies[0].max_tokens, 1200);
+        assert.equal(bodies[0].max_tokens, 900);
         assert.equal(res.canExpandDetails, true);
+        assert.equal(res.detailsText, '');
         assert.match(res.evidenceContext ?? '', /0\.95/);
     });
 
-    it('falls back without reasoning_effort on HTTP 400 and skips it on subsequent calls for that model', async () => {
+    it('keeps long on_demand summary intact without false details split and strips echoed details hint', async () => {
+        const { store } = makeFakeStore();
+        const cfg = makeConfig({ maxToolRounds: 1, detailsMode: 'on_demand' });
+        const longSummary = `*結論：* ${'重點內容。'.repeat(160)}\n_（完整內容請點下方「📖 查看詳細資訊」）_`;
+        const engine = new AgentEngine(
+            cfg,
+            makeFakeTools(),
+            new SlackAttachmentProcessor({
+                slackBotToken: 'xoxb',
+                llmBaseUrl: cfg.llmBaseUrl,
+                llmApiKey: cfg.llmApiKey,
+                llmOcrModel: cfg.llmOcrModel,
+                ocrTimeoutMs: 5000,
+                store,
+            }),
+            store,
+            (async () => new Response(
+                JSON.stringify({
+                    choices: [{ message: { content: longSummary } }],
+                    usage: { prompt_tokens: 50, completion_tokens: 100, total_tokens: 150 },
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+            )) as typeof fetch,
+        );
+        const res = await engine.handleQuestion({ question: '長回答測試', skipTriage: true });
+        assert.equal(res.detailsText, '');
+        assert.equal(res.canExpandDetails, true);
+        assert.ok(!res.summaryText.includes('完整內容請點下方'));
+        assert.ok(res.summaryText.length > 600);
+    });
+
+    it('progressively falls back reasoning_effort (minimal/none -> low -> omitted) on HTTP 400', async () => {
         const { store } = makeFakeStore();
         const cfg = makeConfig({ triageReasoningEffort: 'minimal' });
         const sentBodies: Array<Record<string, unknown>> = [];
@@ -876,10 +908,48 @@ describe('mention-qa MentionQaModule', () => {
         const t2 = await engine.triageMessage({ question: 'PLA 溫度是多少？' });
         assert.equal(t1.tierHint, 'search');
         assert.equal(t2.tierHint, 'search');
-        assert.equal(sentBodies.length, 3);
+        assert.equal(sentBodies.length, 4);
         assert.equal(sentBodies[0].reasoning_effort, 'minimal');
-        assert.equal('reasoning_effort' in sentBodies[1], false);
+        assert.equal(sentBodies[1].reasoning_effort, 'low');
         assert.equal('reasoning_effort' in sentBodies[2], false);
+        assert.equal('reasoning_effort' in sentBodies[3], false);
+
+        // Separate engine where provider rejects 'none' but accepts 'low'
+        const geminiBodies: Array<Record<string, unknown>> = [];
+        const geminiCfg = makeConfig({ triageReasoningEffort: 'none' });
+        const geminiEngine = new AgentEngine(
+            geminiCfg,
+            makeFakeTools(),
+            new SlackAttachmentProcessor({
+                slackBotToken: 'xoxb',
+                llmBaseUrl: geminiCfg.llmBaseUrl,
+                llmApiKey: geminiCfg.llmApiKey,
+                llmOcrModel: geminiCfg.llmOcrModel,
+                ocrTimeoutMs: 5000,
+                store,
+            }),
+            store,
+            (async (_url: string | URL | Request, init?: RequestInit) => {
+                const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+                geminiBodies.push(body);
+                if (body.reasoning_effort === 'none') {
+                    return new Response('{"error":{"message":"reasoning_effort none unsupported"}}', { status: 400 });
+                }
+                return new Response(
+                    JSON.stringify({
+                        choices: [{ message: { content: '{"should_respond":true,"tier_hint":"search","reason":"ok"}' } }],
+                        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+                    }),
+                    { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+            }) as typeof fetch,
+        );
+        await geminiEngine.triageMessage({ question: 'ABS 溫度是多少？' });
+        await geminiEngine.triageMessage({ question: 'TPU 溫度是多少？' });
+        assert.equal(geminiBodies.length, 3);
+        assert.equal(geminiBodies[0].reasoning_effort, 'none');
+        assert.equal(geminiBodies[1].reasoning_effort, 'low');
+        assert.equal(geminiBodies[2].reasoning_effort, 'low');
     });
 
     it('generates on-demand details once, caches them, and respects master bot switch', async () => {

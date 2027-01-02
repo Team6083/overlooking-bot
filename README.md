@@ -166,7 +166,7 @@ The REST API and the webhook relay share one HTTP server. It starts only when at
 | `MENTION_QA_MAX_TOOL_ROUNDS` | `4` | Maximum tool-calling rounds for normal questions (`1`–`15`) |
 | `MENTION_QA_DEEP_SEARCH_MAX_ROUNDS` | `6` | Maximum tool-calling rounds for "擴大搜尋" (`1`–`20`) |
 | `MENTION_QA_DETAILS_MODE` | `on_demand` | `on_demand` generates expandable details only when clicked (saves output tokens); `eager` generates both parts upfront |
-| `MENTION_QA_TRIAGE_REASONING_EFFORT` | `low` | Reasoning effort for triage/follow-up (`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `off`; auto-omitted on HTTP 400) |
+| `MENTION_QA_TRIAGE_REASONING_EFFORT` | `none` | Reasoning effort for triage/follow-up (`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `off`; auto-falls back `none`/`minimal` → `low` → omitted on HTTP 400) |
 | `MENTION_QA_AGENT_REASONING_EFFORT` | `low` | Reasoning effort for agent/details calls (`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `off`; auto-omitted on HTTP 400) |
 | `MENTION_QA_TOOL_TIMEOUT_MS` | `12000` | Per-tool HTTP timeout in ms (`1000`–`120000`) |
 | `MENTION_QA_OCR_TIMEOUT_MS` | `35000` | OCR HTTP timeout in ms (`1000`–`180000`) |

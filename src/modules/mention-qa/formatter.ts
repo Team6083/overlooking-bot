@@ -133,7 +133,21 @@ export function normalizeForSlack(text: string): string {
     return toTraditionalTw(markdownToSlackMrkdwn(text));
 }
 
-export function splitSummaryAndDetails(text: string, fallbackMaxSummary = 550): { summary: string; details: string } {
+const DUPLICATE_DETAILS_HINT_RE = /^[ \t]*_?（完整內容請點下方「[^」]*查看詳細資訊」[^）]*）_?[ \t]*$/gm;
+
+/** Remove echoed "click 查看詳細資訊" footer lines so they don't duplicate the Block Kit context footer. */
+export function stripDuplicateDetailsHint(text: string): string {
+    return (text || '')
+        .replace(DUPLICATE_DETAILS_HINT_RE, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+}
+
+export function splitSummaryAndDetails(
+    text: string,
+    fallbackMaxSummary = 550,
+    useFallbackSplit = true,
+): { summary: string; details: string } {
     const cleaned = (text || '').trim();
     if (!cleaned) return { summary: '', details: '' };
 
@@ -147,7 +161,7 @@ export function splitSummaryAndDetails(text: string, fallbackMaxSummary = 550): 
             : { summary: '', details: '' };
     }
 
-    if (cleaned.length <= fallbackMaxSummary) {
+    if (!useFallbackSplit || cleaned.length <= fallbackMaxSummary) {
         return { summary: cleaned, details: '' };
     }
 

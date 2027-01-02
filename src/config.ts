@@ -190,7 +190,7 @@ export function loadConfig(): Config {
             maxToolRounds: parseIntInRange(optional('MENTION_QA_MAX_TOOL_ROUNDS'), 4, 1, 15, 'MENTION_QA_MAX_TOOL_ROUNDS'),
             deepSearchMaxRounds: parseIntInRange(optional('MENTION_QA_DEEP_SEARCH_MAX_ROUNDS'), 6, 1, 20, 'MENTION_QA_DEEP_SEARCH_MAX_ROUNDS'),
             detailsMode: parseDetailsMode(optional('MENTION_QA_DETAILS_MODE')),
-            triageReasoningEffort: parseReasoningEffort(optional('MENTION_QA_TRIAGE_REASONING_EFFORT'), 'low', 'MENTION_QA_TRIAGE_REASONING_EFFORT'),
+            triageReasoningEffort: parseReasoningEffort(optional('MENTION_QA_TRIAGE_REASONING_EFFORT'), 'none', 'MENTION_QA_TRIAGE_REASONING_EFFORT'),
             agentReasoningEffort: parseReasoningEffort(optional('MENTION_QA_AGENT_REASONING_EFFORT'), 'low', 'MENTION_QA_AGENT_REASONING_EFFORT'),
             toolTimeoutMs: parseIntInRange(optional('MENTION_QA_TOOL_TIMEOUT_MS'), 12000, 1000, 120000, 'MENTION_QA_TOOL_TIMEOUT_MS'),
             ocrTimeoutMs: parseIntInRange(optional('MENTION_QA_OCR_TIMEOUT_MS'), 35000, 1000, 180000, 'MENTION_QA_OCR_TIMEOUT_MS'),
