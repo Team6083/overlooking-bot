@@ -1,4 +1,4 @@
-export type SourceType = 'team_wiki' | 'official_doc' | 'web' | 'slack_history';
+export type SourceType = 'team_wiki' | 'official_doc' | 'web';
 
 export interface Citation {
     title: string;
@@ -108,9 +108,10 @@ export interface WikiSyncStats {
     truncated: boolean;
     glossaryCount: number;
     syncedAt: number;
-    slackSynced?: number;
     trigger?: string;
     nextAutoSyncAt?: number;
+    lastError?: string;
+    lastFailedAt?: number;
 }
 
 export interface BotSwitchMeta {
@@ -136,7 +137,6 @@ export interface BotStatusStats {
     threadsEscalated: number;
     feedbackCounts: Record<string, number>;
     botRepliesCount: number;
-    slackMessagesCount: number;
     docCacheCount: number;
     enabledTargetsCount: number;
     recentQuestions: RecentQuestionRow[];

@@ -1,4 +1,6 @@
 import path from 'node:path';
+import { tokenFor } from '../slack-storage/files';
+import { isSafePublicUrl, readFetchBodyWithLimit } from './html';
 import type { MentionQaStore } from './store';
 import type { AttachmentBatch, AttachmentKind, ProcessedAttachment, SlackFileInput } from './types';
 
@@ -129,20 +131,31 @@ export function attachmentAgentContext(batch: AttachmentBatch): string {
 }
 
 export interface AttachmentProcessorOptions {
-    slackBotToken: string;
+    slackBotToken: string | undefined;
     llmBaseUrl: string;
     llmApiKey: string;
     llmOcrModel: string;
     ocrTimeoutMs: number;
     store?: MentionQaStore;
     fetchImpl?: typeof fetch;
+    isSafeUrlFn?: (rawUrl: string) => Promise<{ ok: boolean; reason: string }>;
+}
+
+function safeTokenFor(url: string, token: string | undefined): string | undefined {
+    try {
+        return tokenFor(url, token);
+    } catch {
+        return undefined;
+    }
 }
 
 export class SlackAttachmentProcessor {
     private fetchFn: typeof fetch;
+    private isSafeUrlFn: (rawUrl: string) => Promise<{ ok: boolean; reason: string }>;
 
     constructor(private opts: AttachmentProcessorOptions) {
         this.fetchFn = opts.fetchImpl ?? globalThis.fetch;
+        this.isSafeUrlFn = opts.isSafeUrlFn ?? isSafePublicUrl;
     }
 
     async ocrBytes(raw: Buffer, mimetype: string, isPdf: boolean): Promise<string> {
@@ -203,27 +216,71 @@ export class SlackAttachmentProcessor {
         return parts.join('\n\n').trim();
     }
 
-    private pickDownloadUrl(file: SlackFileInput, kind: AttachmentKind): string {
+    private pickDownloadUrl(file: SlackFileInput, kind: AttachmentKind): { url: string; isThumbnail: boolean } {
         if (kind === 'image' && (file.size ?? 0) > IMAGE_THUMB_PREFER_BYTES) {
             for (const url of [file.thumb_1024, file.thumb_960, file.thumb_720]) {
-                if (url?.trim()) return url.trim();
+                if (url?.trim()) return { url: url.trim(), isThumbnail: true };
             }
         }
-        return (file.url_private_download || file.url_private || '').trim();
+        return { url: (file.url_private_download || file.url_private || '').trim(), isThumbnail: false };
     }
 
-    private async downloadSlackFile(url: string, allowHtml: boolean): Promise<{ raw?: Buffer; missingScope: boolean }> {
+    private async downloadSlackFile(
+        url: string,
+        allowHtml: boolean,
+        limits: { maxBytes: number; mode: 'reject' | 'truncate' },
+    ): Promise<{ raw?: Buffer; truncated?: boolean; tooLarge?: boolean; missingScope: boolean }> {
+        let parsed: URL;
+        try {
+            parsed = new URL(url);
+        } catch {
+            return { missingScope: false };
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return { missingScope: false };
+        }
+        const isSlackHost = Boolean(safeTokenFor(url, 'check'));
+        if (!isSlackHost) {
+            const check = await this.isSafeUrlFn(url);
+            if (!check.ok) {
+                console.warn(`mention-qa skipped unsafe attachment URL (${parsed.hostname}): ${check.reason}`);
+                return { missingScope: false };
+            }
+        }
+        const token = safeTokenFor(url, this.opts.slackBotToken);
         const resp = await this.fetchFn(url, {
-            headers: { Authorization: `Bearer ${this.opts.slackBotToken}` },
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
             redirect: 'follow',
             signal: AbortSignal.timeout(25_000),
         });
-        if (resp.status === 401 || resp.status === 403) return { missingScope: true };
-        if (!resp.ok) return { missingScope: false };
+        if (resp.status === 401 || resp.status === 403) {
+            await resp.body?.cancel().catch(() => {});
+            return { missingScope: isSlackHost };
+        }
+        if (!resp.ok) {
+            await resp.body?.cancel().catch(() => {});
+            return { missingScope: false };
+        }
+        if (resp.redirected) {
+            try {
+                if (new URL(resp.url).searchParams.has('redir')) {
+                    await resp.body?.cancel().catch(() => {});
+                    return { missingScope: true };
+                }
+            } catch {
+                // ignore malformed resp.url
+            }
+        }
+        const contentLength = parseNum(resp.headers.get('content-length'));
+        if (limits.mode === 'reject' && contentLength !== undefined && contentLength > limits.maxBytes) {
+            await resp.body?.cancel().catch(() => {});
+            return { tooLarge: true, missingScope: false };
+        }
         const ct = resp.headers.get('content-type') ?? '';
-        const raw = Buffer.from(await resp.arrayBuffer());
-        if (isSlackLoginHtml(raw, ct, allowHtml)) return { missingScope: true };
-        return { raw, missingScope: false };
+        const body = await readFetchBodyWithLimit(resp, limits.maxBytes, limits.mode);
+        if (body.tooLarge) return { tooLarge: true, missingScope: false };
+        if (isSlackLoginHtml(body.raw, ct, allowHtml)) return { missingScope: true };
+        return { raw: body.raw, truncated: body.truncated, missingScope: false };
     }
 
     async processSlackFiles(files: SlackFileInput[]): Promise<AttachmentBatch> {
@@ -245,21 +302,61 @@ export class SlackAttachmentProcessor {
                 continue;
             }
 
-            const url = this.pickDownloadUrl(f, kind);
+            const { url, isThumbnail } = this.pickDownloadUrl(f, kind);
             if (!url) {
                 batch.warnings.push(`附件「${name}」缺少下載連結，已略過。`);
                 continue;
             }
 
-            const allowHtml = ['.html', '.htm'].includes(path.extname(name).toLowerCase());
-            let dl: { raw?: Buffer; missingScope: boolean };
-            try {
-                dl = await this.downloadSlackFile(url, allowHtml);
-            } catch (err) {
-                batch.warnings.push(`下載附件「${name}」失敗：${(err as Error).message}`);
+            if (kind === 'pdf' && typeof f.size === 'number' && f.size > MAX_PDF_BYTES) {
+                batch.items.push({
+                    fileId,
+                    name,
+                    mimetype: normMime,
+                    kind: 'unsupported',
+                    note: `PDF 檔案過大（超過 ${MAX_PDF_BYTES / (1024 * 1024)} MB 上限）`,
+                });
+                continue;
+            }
+            if (kind === 'image' && !isThumbnail && typeof f.size === 'number' && f.size > MAX_IMAGE_BYTES) {
+                batch.items.push({
+                    fileId,
+                    name,
+                    mimetype: normMime,
+                    kind: 'unsupported',
+                    note: `圖片檔案過大（超過 ${MAX_IMAGE_BYTES / (1024 * 1024)} MB 上限）`,
+                });
                 continue;
             }
 
+            const limits = kind === 'pdf'
+                ? { maxBytes: MAX_PDF_BYTES, mode: 'reject' as const }
+                : kind === 'image'
+                    ? { maxBytes: MAX_IMAGE_BYTES, mode: 'reject' as const }
+                    : { maxBytes: MAX_TEXT_BYTES, mode: 'truncate' as const };
+
+            const allowHtml = ['.html', '.htm'].includes(path.extname(name).toLowerCase());
+            let dl: { raw?: Buffer; truncated?: boolean; tooLarge?: boolean; missingScope: boolean };
+            try {
+                dl = await this.downloadSlackFile(url, allowHtml, limits);
+            } catch (err) {
+                console.warn(`mention-qa attachment download failed for ${name}:`, err);
+                batch.warnings.push(`下載附件「${name}」失敗。`);
+                continue;
+            }
+
+            if (dl.tooLarge) {
+                const limitMb = kind === 'pdf' ? MAX_PDF_BYTES / (1024 * 1024) : MAX_IMAGE_BYTES / (1024 * 1024);
+                const label = kind === 'pdf' ? 'PDF' : '圖片';
+                batch.items.push({
+                    fileId,
+                    name,
+                    mimetype: normMime,
+                    kind: 'unsupported',
+                    note: `${label} 檔案過大（超過 ${limitMb} MB 上限）`,
+                });
+                continue;
+            }
             if (dl.missingScope) {
                 batch.missingFilesScope = true;
                 batch.warnings.push(`無法下載附件「${name}」（Slack App 缺少 \`files:read\` 權限）。`);
@@ -270,7 +367,7 @@ export class SlackAttachmentProcessor {
                 continue;
             }
 
-            batch.items.push(await this.buildFromBytes(fileId, name, normMime, kind, dl.raw));
+            batch.items.push(await this.buildFromBytes(fileId, name, normMime, kind, dl.raw, dl.truncated));
         }
         return batch;
     }
@@ -281,6 +378,7 @@ export class SlackAttachmentProcessor {
         mimetype: string,
         kind: AttachmentKind,
         raw: Buffer,
+        truncated = false,
     ): Promise<ProcessedAttachment> {
         if (kind === 'image') {
             if (raw.length > MAX_IMAGE_BYTES) {
@@ -332,7 +430,7 @@ export class SlackAttachmentProcessor {
                 mimetype,
                 kind: 'text',
                 extractedText: truncateText(clipped.toString('utf8')),
-                note: raw.length > MAX_TEXT_BYTES ? `檔案超過 ${MAX_TEXT_BYTES / 1024} KB，僅讀取前段內容` : '',
+                note: (truncated || raw.length > MAX_TEXT_BYTES) ? `檔案超過 ${MAX_TEXT_BYTES / 1024} KB，僅讀取前段內容` : '',
             };
         }
         return { fileId, name, mimetype, kind: 'unsupported', note: UNSUPPORTED_NOTE };

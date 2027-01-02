@@ -1,14 +1,26 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import http from 'node:http';
+import { PassThrough } from 'node:stream';
+import type { MentionQaConfig } from '../../config';
 import {
     detectImageMagic,
     isSlackLoginHtml,
     SlackAttachmentProcessor,
 } from './attachments';
 import { matchesExplicitEscalate, matchesIgnorePattern } from './engine';
-import { extractFocusedExcerpt, htmlFragmentToMarkdown, isDisallowedIp, isSafePublicUrl } from './html';
+import {
+    extractFocusedExcerpt,
+    htmlFragmentToMarkdown,
+    isDisallowedIp,
+    isSafePublicUrl,
+    safeFetchPublicUrl,
+    type SafeFetchRequestFn,
+} from './html';
 import { dayBoundsInTimeZone, formatUptime, msUntilNextDailySync } from './schedule';
 import type { MentionQaStore } from './store';
+import { MentionQaTools, parseSphinxIndex } from './tools';
 
 describe('mention-qa html & SSRF helpers', () => {
     it('converts HTML fragments with tables, headings, lists, and code into Markdown', () => {
@@ -35,19 +47,164 @@ describe('mention-qa html & SSRF helpers', () => {
         assert.match(excerpt, /PETG 流量比例預設值為 0\.95/);
     });
 
-    it('blocks private/loopback/metadata IPs and allows public URLs via DNS check', async () => {
+    it('blocks private/loopback/metadata/IPv4-mapped IPv6 addresses via isSafePublicUrl', async () => {
         assert.equal(isDisallowedIp('127.0.0.1'), true);
         assert.equal(isDisallowedIp('10.0.0.5'), true);
         assert.equal(isDisallowedIp('192.168.1.10'), true);
         assert.equal(isDisallowedIp('169.254.169.254'), true);
         assert.equal(isDisallowedIp('::1'), true);
         assert.equal(isDisallowedIp('::ffff:127.0.0.1'), true);
+        assert.equal(isDisallowedIp('::ffff:7f00:1'), true);
         assert.equal(isDisallowedIp('8.8.8.8'), false);
 
         assert.equal((await isSafePublicUrl('http://localhost:8080/a')).ok, false);
+        assert.equal((await isSafePublicUrl('http://[::ffff:127.0.0.1]/')).ok, false);
+        assert.equal((await isSafePublicUrl('http://[::ffff:169.254.169.254]/')).ok, false);
+        assert.equal((await isSafePublicUrl('http://[::ffff:10.0.0.1]/')).ok, false);
+        assert.equal((await isSafePublicUrl('http://[::ffff:7f00:1]/')).ok, false);
+        assert.equal((await isSafePublicUrl('http://[64:ff9b::127.0.0.1]/')).ok, false);
+        assert.equal((await isSafePublicUrl('http://2130706433/')).ok, false);
         assert.equal((await isSafePublicUrl('file:///etc/passwd')).ok, false);
         assert.equal((await isSafePublicUrl('https://internal.test', async () => [{ address: '10.1.2.3' }])).ok, false);
+        assert.equal(
+            (await isSafePublicUrl('https://mixed.test', async () => [{ address: '93.184.216.34' }, { address: '127.0.0.1' }])).ok,
+            false,
+        );
         assert.equal((await isSafePublicUrl('https://public.test', async () => [{ address: '93.184.216.34' }])).ok, true);
+    });
+
+    it('blocks connect-time private DNS targets before touching the server', async () => {
+        let hits = 0;
+        const server = http.createServer((_req, res) => {
+            hits++;
+            res.end('secret');
+        });
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+        try {
+            const addr = server.address();
+            assert.ok(addr && typeof addr === 'object');
+            const target = `http://evil.example:${addr.port}/secret`;
+
+            const v4 = await safeFetchPublicUrl(target, {
+                lookupFn: async () => [{ address: '127.0.0.1', family: 4 }],
+            });
+            assert.equal(v4.ok, false);
+            assert.equal(v4.blocked, true);
+
+            const v6 = await safeFetchPublicUrl(target, {
+                lookupFn: async () => [{ address: '::ffff:7f00:1', family: 6 }],
+            });
+            assert.equal(v6.ok, false);
+            assert.equal(v6.blocked, true);
+            assert.equal(hits, 0);
+        } finally {
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+    });
+
+    it('validates every redirect hop manually and caps streamed response bytes', async () => {
+        let hopCalls = 0;
+        const makeMockReq = (
+            handler: (url: URL, cb: (res: http.IncomingMessage) => void) => void,
+        ): SafeFetchRequestFn => (url, _options, cb) => {
+            const req = new EventEmitter() as http.ClientRequest;
+            req.destroyed = false;
+            req.destroy = (err?: Error) => {
+                req.destroyed = true;
+                if (err) req.emit('error', err);
+                return req;
+            };
+            req.end = () => {
+                handler(url, cb);
+                return req;
+            };
+            return req;
+        };
+
+        const redirectRes = await safeFetchPublicUrl('https://public.test/start', {
+            lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+            requestFn: makeMockReq((_url, cb) => {
+                hopCalls++;
+                const res = new PassThrough() as unknown as http.IncomingMessage;
+                res.statusCode = 302;
+                res.headers = { location: 'http://127.0.0.1/internal' };
+                cb(res);
+            }),
+        });
+        assert.equal(redirectRes.ok, false);
+        assert.equal(redirectRes.blocked, true);
+        assert.equal(hopCalls, 1);
+
+        const loopRes = await safeFetchPublicUrl('https://public.test/loop', {
+            maxRedirects: 2,
+            lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+            requestFn: makeMockReq((_url, cb) => {
+                const res = new PassThrough() as unknown as http.IncomingMessage;
+                res.statusCode = 302;
+                res.headers = { location: 'https://public.test/loop' };
+                cb(res);
+            }),
+        });
+        assert.equal(loopRes.ok, false);
+        assert.match(loopRes.reason, /重導向/);
+
+        const streamedRes = await safeFetchPublicUrl('https://public.test/big', {
+            maxBytes: 80,
+            lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+            requestFn: makeMockReq((_url, cb) => {
+                const stream = new PassThrough();
+                const res = stream as unknown as http.IncomingMessage;
+                res.statusCode = 200;
+                res.headers = { 'content-type': 'text/html' };
+                cb(res);
+                stream.write(Buffer.alloc(50, 0x61));
+                stream.write(Buffer.alloc(50, 0x62));
+                stream.write(Buffer.alloc(50, 0x63));
+                stream.end();
+            }),
+        });
+        assert.equal(streamedRes.ok, true);
+        assert.equal(streamedRes.truncated, true);
+        assert.equal(streamedRes.body.length, 80);
+    });
+});
+
+describe('mention-qa Sphinx index parsing', () => {
+    it('strips both Search.setIndex prefix and trailing paren/semicolon and serves WPILib results', async () => {
+        const sample = 'Search.setIndex({"docnames":["docs/pid"],"titles":["PID Controller"],"terms":{"pid":[0]},"titleterms":{"pid":[0]}});';
+        const parsed = parseSphinxIndex(sample);
+        assert.deepEqual(parsed.docnames, ['docs/pid']);
+
+        const cache = new Map<string, { content: string }>();
+        const fakeStore = {
+            getCachedDoc: async (s: string, k: string) => cache.get(`${s}:${k}`) ?? null,
+            setCachedDoc: async (doc: { source: string; docKey: string; content: string }) => {
+                cache.set(`${doc.source}:${doc.docKey}`, { content: doc.content });
+            },
+        } as unknown as MentionQaStore;
+        const cfg = {
+            wikiUrl: 'https://wiki.cmsrobotics.org',
+            wikiSiteId: 'site-1',
+            bambuWikiUrl: 'https://wiki.bambulab.com',
+            toolTimeoutMs: 5000,
+        } as MentionQaConfig;
+
+        const tools = new MentionQaTools(
+            cfg,
+            fakeStore,
+            (async () => new Response(sample, { status: 200 })) as typeof fetch,
+        );
+        const res = await tools.searchFrcDocs({ query: 'pid', source: 'wpilib' });
+        assert.match(res.content, /PID Controller/);
+        assert.equal(res.citations?.[0]?.url, 'https://docs.wpilib.org/en/stable/docs/pid.html');
+
+        const badTools = new MentionQaTools(
+            cfg,
+            { getCachedDoc: async () => null, setCachedDoc: async () => {} } as unknown as MentionQaStore,
+            (async () => new Response('Search.setIndex({broken', { status: 200 })) as typeof fetch,
+        );
+        const badRes = await badTools.searchFrcDocs({ query: 'pid', source: 'wpilib' });
+        assert.match(badRes.content, /找不到/);
     });
 });
 
@@ -74,12 +231,22 @@ describe('mention-qa schedule helpers', () => {
 });
 
 describe('mention-qa routing patterns', () => {
-    it('detects explicit escalation requests without hijacking technical questions', () => {
+    it('detects explicit escalation requests without hijacking technical or informational questions', () => {
         assert.equal(matchesExplicitEscalate('你可以叫本人來回答嗎'), true);
         assert.equal(matchesExplicitEscalate('<@U12345> 請真人來看一下'), true);
         assert.equal(matchesExplicitEscalate('請學長來處理'), true);
+        assert.equal(matchesExplicitEscalate('通知負責人'), true);
+        assert.equal(matchesExplicitEscalate('轉交給本人'), true);
+        assert.equal(matchesExplicitEscalate('請負責人來看一下'), true);
+        assert.equal(matchesExplicitEscalate('再幫我叫一次本人'), true);
+
         assert.equal(matchesExplicitEscalate('學長上次教的流量比例是多少？'), false);
         assert.equal(matchesExplicitEscalate('請問學長 PETG 溫度怎麼設？'), false);
+        assert.equal(matchesExplicitEscalate('請問雷切負責人是誰？'), false);
+        assert.equal(matchesExplicitEscalate('請問 3D 列印負責人是哪位？'), false);
+        assert.equal(matchesExplicitEscalate('請問要去哪裡找負責人？'), false);
+        assert.equal(matchesExplicitEscalate('請問本人不在可以借用嗎？'), false);
+        assert.equal(matchesExplicitEscalate('找不到負責人聯絡方式'), false);
     });
 
     it('matches greeting/ack ignore patterns only', () => {
@@ -168,5 +335,70 @@ describe('mention-qa attachments & OCR', () => {
         assert.equal(loggedUsage[0].ocrPages, 2);
         assert.equal(savedSnapshots.length, 1);
         assert.equal(savedSnapshots[0].spend, 0.25);
+    });
+
+    it('sends bot token only to Slack hosts and enforces pre-download and streaming size caps', async () => {
+        const seenAuth = new Map<string, string | null>();
+        let fetchCalls = 0;
+
+        const processor = new SlackAttachmentProcessor({
+            slackBotToken: 'xoxb-secret',
+            llmBaseUrl: 'https://llm.example/v1',
+            llmApiKey: 'key-test',
+            llmOcrModel: 'mineru-standard',
+            ocrTimeoutMs: 5000,
+            isSafeUrlFn: async () => ({ ok: true, reason: '' }),
+            fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+                fetchCalls++;
+                const u = String(url);
+                const hdrs = new Headers(init?.headers);
+                seenAuth.set(u, hdrs.get('authorization'));
+                if (u.endsWith('/stream-big.png')) {
+                    const stream = new ReadableStream<Uint8Array>({
+                        start(controller) {
+                            controller.enqueue(new Uint8Array(4 * 1024 * 1024));
+                            controller.enqueue(new Uint8Array(4 * 1024 * 1024));
+                            controller.close();
+                        },
+                    });
+                    return new Response(stream, { status: 200, headers: { 'content-type': 'image/png' } });
+                }
+                if (u.endsWith('/stream-big.txt')) {
+                    const stream = new ReadableStream<Uint8Array>({
+                        start(controller) {
+                            controller.enqueue(new Uint8Array(400 * 1024).fill(0x61));
+                            controller.enqueue(new Uint8Array(400 * 1024).fill(0x62));
+                            controller.close();
+                        },
+                    });
+                    return new Response(stream, { status: 200, headers: { 'content-type': 'text/plain' } });
+                }
+                return new Response(pngHeader, { status: 200, headers: { 'content-type': 'image/png' } });
+            }) as typeof fetch,
+        });
+
+        await processor.processSlackFiles([
+            { id: 'F1', name: 'slack.png', mimetype: 'image/png', url_private_download: 'https://files.slack.com/slack.png' },
+            { id: 'F2', name: 'ext.png', mimetype: 'image/png', url_private_download: 'https://external.example.com/ext.png' },
+        ]);
+        assert.equal(seenAuth.get('https://files.slack.com/slack.png'), 'Bearer xoxb-secret');
+        assert.equal(seenAuth.get('https://external.example.com/ext.png'), null);
+
+        const callsBeforeOversized = fetchCalls;
+        const pdfBatch = await processor.processSlackFiles([
+            { id: 'F3', name: 'huge.pdf', mimetype: 'application/pdf', size: 13 * 1024 * 1024, url_private_download: 'https://files.slack.com/huge.pdf' },
+        ]);
+        assert.equal(fetchCalls, callsBeforeOversized);
+        assert.equal(pdfBatch.items[0].kind, 'unsupported');
+        assert.match(pdfBatch.items[0].note ?? '', /過大/);
+
+        const streamBatch = await processor.processSlackFiles([
+            { id: 'F4', name: 'stream-big.png', mimetype: 'image/png', url_private_download: 'https://files.slack.com/stream-big.png' },
+            { id: 'F5', name: 'stream-big.txt', mimetype: 'text/plain', url_private_download: 'https://files.slack.com/stream-big.txt' },
+        ]);
+        assert.equal(streamBatch.items[0].kind, 'unsupported');
+        assert.match(streamBatch.items[0].note ?? '', /過大/);
+        assert.equal(streamBatch.items[1].kind, 'text');
+        assert.match(streamBatch.items[1].note ?? '', /512 KB/);
     });
 });

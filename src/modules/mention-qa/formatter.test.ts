@@ -6,6 +6,7 @@ import {
     markdownToSlackMrkdwn,
     markBlocksDetailsExpanded,
     markBlocksEscalated,
+    sanitizeModelOutput,
     splitSlackSections,
     splitSummaryAndDetails,
     toSimplifiedCn,
@@ -13,6 +14,20 @@ import {
 } from './formatter';
 
 describe('mention-qa formatter', () => {
+    it('strips Slack mention and broadcast tokens from model output while keeping links and code', () => {
+        const input = '提醒 <!channel> <!here> <!everyone> <!subteam^S123|@team> <@U12345> <@W999|name>，詳情見 <https://example.com|連結> 與 `<@U000>` ```\n<!channel>\n```';
+        const out = sanitizeModelOutput(input);
+        assert.ok(!out.includes('<!channel> ') && !out.startsWith('提醒 <!channel>'));
+        assert.ok(!out.includes('<!here>'));
+        assert.ok(!out.includes('<!everyone>'));
+        assert.ok(!out.includes('<!subteam^'));
+        assert.ok(!out.includes('<@U12345>'));
+        assert.ok(!out.includes('<@W999|name>'));
+        assert.ok(out.includes('<https://example.com|連結>'));
+        assert.ok(out.includes('`<@U000>`'));
+        assert.ok(out.includes('```\n<!channel>\n```'));
+    });
+
     it('converts Simplified Chinese to Taiwan Traditional Chinese and fixes engineering terminology', () => {
         const input = '打印机默认设置不支持网络服务器，检查打印板与万用表，参考官方文件与参数分段。';
         const out = toTraditionalTw(input);

@@ -60,7 +60,6 @@ import { MentionQaModule } from './modules/mention-qa';
             appHomeModule,
             collections,
             config.mentionQa,
-            { botToken: config.slack.botToken, userToken: config.slack.userToken },
         );
         await mentionQaModule.init();
     }

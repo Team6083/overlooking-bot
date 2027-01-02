@@ -15,45 +15,7 @@ import type {
     WikiSyncStats,
 } from './types';
 
-function escapeRegex(s: string): string {
-    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function extractSearchTerms(query: string): string[] {
-    const terms: string[] = [];
-    const seen = new Set<string>();
-    const add = (t: string) => {
-        const key = t.toLowerCase();
-        if (t && !seen.has(key)) {
-            seen.add(key);
-            terms.push(t);
-        }
-    };
-    for (const m of query.toLowerCase().matchAll(/[a-z0-9][a-z0-9._:/-]*/g)) {
-        if (m[0].length >= 2) add(m[0]);
-    }
-    for (const m of query.matchAll(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g)) {
-        const run = m[0];
-        if (run.length === 1) {
-            add(run);
-        } else {
-            for (let i = 0; i < run.length - 1; i++) {
-                add(run.slice(i, i + 2));
-                if (terms.length >= 24) return terms;
-            }
-        }
-    }
-    return terms.slice(0, 24);
-}
-
-export interface SlackHistoryHit {
-    channel: string;
-    ts: string;
-    threadTs: string;
-    user: string;
-    text: string;
-    score: number;
-}
+const STATS_TTL_SEC = 90 * 86_400;
 
 export class MentionQaStore {
     constructor(
@@ -63,13 +25,12 @@ export class MentionQaStore {
         private feedback: Collection<MentionQaFeedbackDoc>,
         private usage: Collection<MentionQaUsageDoc>,
         private cache: Collection<MentionQaCacheDoc>,
-        private messages: Collection,
     ) {}
 
     async ensureIndexes(): Promise<void> {
         await Promise.all([
-            this.usage.createIndex({ createdAt: -1 }),
-            this.feedback.createIndex({ createdAt: -1 }),
+            this.usage.createIndex({ createdAt: 1 }, { expireAfterSeconds: STATS_TTL_SEC }),
+            this.feedback.createIndex({ createdAt: 1 }, { expireAfterSeconds: STATS_TTL_SEC }),
             this.cache.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
         ]).catch((err) => console.warn('mention-qa ensureIndexes warning:', err));
     }
@@ -104,7 +65,7 @@ export class MentionQaStore {
             rootUserId: input.rootUserId || existing?.rootUserId || '',
             targetUserIds: input.targetUserIds?.length ? input.targetUserIds : (existing?.targetUserIds ?? []),
             status: input.status,
-            escalatedAt: input.status === 'escalated' ? now : existing?.escalatedAt,
+            escalatedAt: input.status === 'escalated' ? (existing?.escalatedAt ?? now) : existing?.escalatedAt,
             escalatedBy: input.escalatedBy ?? existing?.escalatedBy,
             lastBotTs: input.lastBotTs ?? existing?.lastBotTs,
             lastQuestion: input.lastQuestion || existing?.lastQuestion || '',
@@ -337,8 +298,22 @@ export class MentionQaStore {
     }
 
     async getLlmUsageSummary(since?: Date): Promise<LlmUsageSummary> {
-        const filter = since ? { createdAt: { $gte: since } } : {};
-        const docs = await this.usage.find(filter).toArray();
+        const pipeline: Array<Record<string, unknown>> = [];
+        if (since) pipeline.push({ $match: { createdAt: { $gte: since } } });
+        pipeline.push({
+            $group: {
+                _id: '$model',
+                calls: { $sum: 1 },
+                promptTokens: { $sum: '$promptTokens' },
+                completionTokens: { $sum: '$completionTokens' },
+                totalTokens: { $sum: '$totalTokens' },
+                reasoningTokens: { $sum: '$reasoningTokens' },
+                cachedTokens: { $sum: '$cachedTokens' },
+                ocrPages: { $sum: '$ocrPages' },
+                costUsd: { $sum: '$costUsd' },
+            },
+        });
+        const rows = await this.usage.aggregate(pipeline).toArray() as Array<Record<string, unknown>>;
         const totals: LlmUsageSummary = {
             calls: 0,
             promptTokens: 0,
@@ -350,39 +325,29 @@ export class MentionQaStore {
             costUsd: 0,
             byModel: [],
         };
-        const byModel = new Map<string, ModelUsageRow>();
-        for (const d of docs) {
-            totals.calls += 1;
-            totals.promptTokens += d.promptTokens;
-            totals.completionTokens += d.completionTokens;
-            totals.totalTokens += d.totalTokens;
-            totals.reasoningTokens += d.reasoningTokens;
-            totals.cachedTokens += d.cachedTokens;
-            totals.ocrPages += d.ocrPages;
-            totals.costUsd += d.costUsd;
-
-            const existing = byModel.get(d.model) ?? {
-                model: d.model,
-                calls: 0,
-                promptTokens: 0,
-                completionTokens: 0,
-                totalTokens: 0,
-                reasoningTokens: 0,
-                cachedTokens: 0,
-                ocrPages: 0,
-                costUsd: 0,
+        const byModel: ModelUsageRow[] = rows.map((r) => {
+            const row: ModelUsageRow = {
+                model: String(r._id ?? ''),
+                calls: Number(r.calls ?? 0),
+                promptTokens: Number(r.promptTokens ?? 0),
+                completionTokens: Number(r.completionTokens ?? 0),
+                totalTokens: Number(r.totalTokens ?? 0),
+                reasoningTokens: Number(r.reasoningTokens ?? 0),
+                cachedTokens: Number(r.cachedTokens ?? 0),
+                ocrPages: Number(r.ocrPages ?? 0),
+                costUsd: Number(r.costUsd ?? 0),
             };
-            existing.calls += 1;
-            existing.promptTokens += d.promptTokens;
-            existing.completionTokens += d.completionTokens;
-            existing.totalTokens += d.totalTokens;
-            existing.reasoningTokens += d.reasoningTokens;
-            existing.cachedTokens += d.cachedTokens;
-            existing.ocrPages += d.ocrPages;
-            existing.costUsd += d.costUsd;
-            byModel.set(d.model, existing);
-        }
-        totals.byModel = [...byModel.values()].sort((a, b) => b.totalTokens - a.totalTokens || b.calls - a.calls);
+            totals.calls += row.calls;
+            totals.promptTokens += row.promptTokens;
+            totals.completionTokens += row.completionTokens;
+            totals.totalTokens += row.totalTokens;
+            totals.reasoningTokens += row.reasoningTokens;
+            totals.cachedTokens += row.cachedTokens;
+            totals.ocrPages += row.ocrPages;
+            totals.costUsd += row.costUsd;
+            return row;
+        });
+        totals.byModel = byModel.sort((a, b) => b.totalTokens - a.totalTokens || b.calls - a.calls);
         return totals;
     }
 
@@ -395,9 +360,9 @@ export class MentionQaStore {
             threadsTotal,
             threadsActive,
             threadsEscalated,
-            allFeedback,
+            feedbackGroups,
+            recentFeedback,
             botRepliesCount,
-            slackMessagesCount,
             docCacheCount,
             enabledTargets,
         ] = await Promise.all([
@@ -408,16 +373,19 @@ export class MentionQaStore {
             this.threads.countDocuments({}),
             this.threads.countDocuments({ status: 'active' }),
             this.threads.countDocuments({ status: 'escalated' }),
-            this.feedback.find({}).sort({ createdAt: -1 }).toArray(),
+            this.feedback.aggregate([
+                { $group: { _id: '$actionTaken', count: { $sum: 1 } } },
+            ]).toArray() as Promise<Array<{ _id?: unknown; count?: unknown }>>,
+            this.feedback.find({}).sort({ createdAt: -1 }).limit(5).toArray(),
             this.replies.countDocuments({}),
-            this.messages.countDocuments({}),
             this.cache.countDocuments({}),
             this.getEnabledTargets(),
         ]);
 
         const feedbackCounts: Record<string, number> = {};
-        for (const f of allFeedback) {
-            feedbackCounts[f.actionTaken] = (feedbackCounts[f.actionTaken] ?? 0) + 1;
+        for (const g of feedbackGroups) {
+            const key = String(g._id ?? '');
+            feedbackCounts[key] = Number(g.count ?? 0);
         }
         return {
             usageAll,
@@ -429,55 +397,14 @@ export class MentionQaStore {
             threadsEscalated,
             feedbackCounts,
             botRepliesCount,
-            slackMessagesCount,
             docCacheCount,
             enabledTargetsCount: enabledTargets.length,
-            recentQuestions: allFeedback.slice(0, 5).map((f) => ({
+            recentQuestions: recentFeedback.map((f) => ({
                 question: f.question,
                 tier: f.tier,
                 actionTaken: f.actionTaken,
                 createdAt: Math.floor(f.createdAt.getTime() / 1000),
             })),
         };
-    }
-
-    // ---------- Slack message archive search (reusing SlackStorageModule's `messages`) ----------
-
-    async searchSlackMessages(query: string, channelId?: string, limit = 6): Promise<SlackHistoryHit[]> {
-        const terms = extractSearchTerms(query);
-        if (!terms.length) return [];
-
-        const regexes = terms.map((t) => ({ text: { $regex: escapeRegex(t), $options: 'i' } }));
-        const filter: Record<string, unknown> = {
-            $and: [
-                { $or: regexes },
-                { bot_id: { $exists: false } },
-                { text: { $type: 'string', $ne: '' } },
-            ],
-        };
-        if (channelId) filter.channel = channelId;
-
-        const candidates = await this.messages.find(filter).sort({ ts: -1 }).limit(60).toArray();
-        const scored: SlackHistoryHit[] = candidates.map((m) => {
-            const text = String(m.text ?? '');
-            const lower = text.toLowerCase();
-            let score = 0;
-            for (const t of terms) {
-                if (lower.includes(t.toLowerCase())) score += t.length >= 2 ? 2 : 1;
-            }
-            const ts = String(m.ts ?? '');
-            const threadTs = String(m.thread_ts ?? ts);
-            if (ts !== threadTs) score += 0.5; // boost thread replies (likely answers)
-            return {
-                channel: String(m.channel ?? ''),
-                ts,
-                threadTs,
-                user: String(m.user ?? 'member'),
-                text,
-                score,
-            };
-        });
-        scored.sort((a, b) => b.score - a.score);
-        return scored.slice(0, limit);
     }
 }

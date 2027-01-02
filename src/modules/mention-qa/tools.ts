@@ -1,5 +1,11 @@
 import type { MentionQaConfig } from '../../config';
-import { decodeHtmlEntities, extractFocusedExcerpt, htmlFragmentToMarkdown, isSafePublicUrl } from './html';
+import {
+    decodeHtmlEntities,
+    extractFocusedExcerpt,
+    htmlFragmentToMarkdown,
+    readFetchBodyWithLimit,
+    safeFetchPublicUrl,
+} from './html';
 import { toSimplifiedCn } from './formatter';
 import type { MentionQaStore } from './store';
 import type { Citation, OpenAiToolCall, OpenAiToolSchema, ToolResult } from './types';
@@ -8,7 +14,7 @@ const USER_AGENT = 'Mozilla/5.0 (compatible; OverlookingBot/3.0; +https://wiki.c
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const INTERNAL_LINK_RE = /\[([^\]]+)\]\((\/[A-Za-z0-9_./-]+)\)/g;
 const TEMPLATE_CONTENTS_RE = /<template[^>]*slot="contents"[^>]*>([\s\S]*?)<\/template>/i;
-const SPHINX_PREFIX_RE = /^Search\.setIndex\(|\)\s*;?\s*$/;
+const SPHINX_PREFIX_RE = /^Search\.setIndex\(|\)\s*;?\s*$/g;
 const SITEMAP_LOC_RE = /<loc>([^<]+)<\/loc>/g;
 const TITLE_RE = /<title[^>]*>([\s\S]*?)<\/title>/i;
 
@@ -193,22 +199,6 @@ export const TOOL_SCHEMAS: OpenAiToolSchema[] = [
             },
         },
     },
-    {
-        type: 'function',
-        function: {
-            name: 'search_slack_history',
-            description: '搜尋頻道過去的 Slack 對話紀錄（優先呈現學長姐／人類成員的回覆與解答）。',
-            parameters: {
-                type: 'object',
-                properties: {
-                    query: { type: 'string' },
-                    channel_id: { type: 'string' },
-                    limit: { type: 'integer' },
-                },
-                required: ['query'],
-            },
-        },
-    },
 ];
 
 const READ_TOOLS = new Set([
@@ -216,6 +206,12 @@ const READ_TOOLS = new Set([
     'read_bambu_wiki_page',
     'read_official_doc',
     'fetch_webpage',
+]);
+
+const SEARCH_FETCHABLE_TOOLS = new Set([
+    'search_web',
+    'search_frc_docs',
+    'search_bambu_wiki',
 ]);
 
 function normalizeBambuQuery(query: string): string {
@@ -226,11 +222,16 @@ function normalizeBambuQuery(query: string): string {
     return toSimplifiedCn(q);
 }
 
-interface SphinxIndex {
+export interface SphinxIndex {
     docnames?: string[];
     titles?: string[];
     terms?: Record<string, number | number[]>;
     titleterms?: Record<string, number | number[]>;
+}
+
+export function parseSphinxIndex(rawText: string): SphinxIndex {
+    const stripped = rawText.trim().replace(SPHINX_PREFIX_RE, '');
+    return JSON.parse(stripped) as SphinxIndex;
 }
 
 function scoreSphinxIndex(index: SphinxIndex, query: string, limit = 6): Array<{ docname: string; title: string }> {
@@ -303,16 +304,18 @@ export class MentionQaTools {
     private siteIdResolved = false;
     private wikiHost: string;
     private fetchFn: typeof fetch;
+    private safeFetchFn: typeof safeFetchPublicUrl;
 
     constructor(
         private config: MentionQaConfig,
         private store: MentionQaStore,
-        private slackUserToken?: string,
         fetchImpl?: typeof fetch,
+        safeFetchImpl?: typeof safeFetchPublicUrl,
     ) {
         this.siteId = config.wikiSiteId;
         this.wikiHost = new URL(config.wikiUrl).hostname;
         this.fetchFn = fetchImpl ?? globalThis.fetch;
+        this.safeFetchFn = safeFetchImpl ?? safeFetchPublicUrl;
     }
 
     private wikiAuthHeaders(): Record<string, string> {
@@ -373,9 +376,12 @@ export class MentionQaTools {
         }
     }
 
-    async syncCatalog(): Promise<{ pageCount: number; truncated: boolean; glossaryCount: number; syncedAt: number }> {
+    async syncCatalog(): Promise<
+        | { ok: true; pageCount: number; truncated: boolean; glossaryCount: number; syncedAt: number }
+        | { ok: false; error: string; syncedAt: number }
+    > {
+        const syncedAt = Math.floor(Date.now() / 1000);
         const siteId = await this.resolveSiteId();
-        await this.store.clearCacheSource('cms_wiki_page');
         let pageCount = 0;
         let truncated = false;
         try {
@@ -383,28 +389,27 @@ export class MentionQaTools {
                 `${this.config.wikiUrl}/_api/sites/${siteId}/tree/graph?locale=en`,
                 { headers: this.wikiAuthHeaders(), signal: AbortSignal.timeout(12_000) },
             );
-            if (resp.ok) {
-                const data = (await resp.json()) as { pages?: unknown[]; truncated?: boolean };
-                pageCount = (data.pages ?? []).length;
-                truncated = Boolean(data.truncated);
-                await this.store.setCachedDoc({
-                    source: 'cms_wiki_catalog',
-                    docKey: 'en',
-                    title: 'CMS Wiki Catalog',
-                    url: `${this.config.wikiUrl}/`,
-                    content: JSON.stringify(data),
-                    ttlSeconds: 3600,
-                });
+            if (!resp.ok) {
+                const error = `HTTP ${resp.status}`;
+                console.warn(`CMS Wiki catalog sync failed: ${error}`);
+                return { ok: false, error, syncedAt };
             }
+            const data = (await resp.json()) as { pages?: unknown[]; truncated?: boolean };
+            pageCount = (data.pages ?? []).length;
+            truncated = Boolean(data.truncated);
         } catch (err) {
+            const error = err instanceof Error ? err.message : String(err);
             console.warn('CMS Wiki catalog sync failed:', err);
+            return { ok: false, error, syncedAt };
         }
+        await this.store.clearCacheSource('cms_wiki_page');
         const glossary = await this.loadGlossary(true);
         return {
+            ok: true,
             pageCount,
             truncated,
             glossaryCount: glossary.length,
-            syncedAt: Math.floor(Date.now() / 1000),
+            syncedAt,
         };
     }
 
@@ -713,14 +718,23 @@ export class MentionQaTools {
         if (cached) {
             try {
                 return JSON.parse(cached.content) as SphinxIndex;
-            } catch {
-                // ignore
+            } catch (err) {
+                console.warn(`mention-qa cached Sphinx index parse failed (${source}):`, err);
             }
         }
         const resp = await this.fetchFn(indexUrl, { headers: { 'User-Agent': USER_AGENT }, signal: AbortSignal.timeout(15_000) });
-        if (!resp.ok) return {};
-        const text = (await resp.text()).trim().replace(SPHINX_PREFIX_RE, '');
-        const data = JSON.parse(text) as SphinxIndex;
+        if (!resp.ok) {
+            console.warn(`mention-qa Sphinx index fetch failed (${source}): HTTP ${resp.status}`);
+            return {};
+        }
+        const rawText = await resp.text();
+        let data: SphinxIndex;
+        try {
+            data = parseSphinxIndex(rawText);
+        } catch (err) {
+            console.warn(`mention-qa Sphinx index parse failed (${source}):`, err);
+            return {};
+        }
         await this.store.setCachedDoc({
             source: 'sphinx_index',
             docKey: source,
@@ -779,13 +793,19 @@ export class MentionQaTools {
 
         const results: Array<{ label: string; title: string; url: string; snippet: string }> = [];
         if (src === 'all' || src === 'wpilib') {
-            const idx = await this.loadSphinxIndex('wpilib', `${WPILIB_BASE}/searchindex.js`).catch(() => ({}));
+            const idx = await this.loadSphinxIndex('wpilib', `${WPILIB_BASE}/searchindex.js`).catch((err) => {
+                console.warn('mention-qa: failed to load wpilib Sphinx index:', err);
+                return {};
+            });
             for (const h of scoreSphinxIndex(idx, q, 4)) {
                 results.push({ label: 'WPILib', title: h.title, url: `${WPILIB_BASE}/${h.docname}.html`, snippet: h.docname });
             }
         }
         if (src === 'all' || src === 'ctre') {
-            const idx = await this.loadSphinxIndex('ctre', `${CTRE_BASE}/searchindex.js`).catch(() => ({}));
+            const idx = await this.loadSphinxIndex('ctre', `${CTRE_BASE}/searchindex.js`).catch((err) => {
+                console.warn('mention-qa: failed to load ctre Sphinx index:', err);
+                return {};
+            });
             for (const h of scoreSphinxIndex(idx, q, 4)) {
                 results.push({ label: 'CTRE Phoenix 6', title: h.title, url: `${CTRE_BASE}/${h.docname}.html`, snippet: h.docname });
             }
@@ -882,9 +902,39 @@ export class MentionQaTools {
             }
         }
 
-        const resp = await this.fetchFn(cleanUrl, { headers: { 'User-Agent': USER_AGENT }, redirect: 'follow', signal: AbortSignal.timeout(12_000) });
-        if (!resp.ok) return { content: `讀取官方文件失敗（HTTP ${resp.status}）：${cleanUrl}` };
-        const html = await resp.text();
+        let currentUrl = cleanUrl;
+        let resp: Response | undefined;
+        for (let hop = 0; hop <= 5; hop++) {
+            const hopResp = await this.fetchFn(currentUrl, {
+                headers: { 'User-Agent': USER_AGENT },
+                redirect: 'manual',
+                signal: AbortSignal.timeout(12_000),
+            });
+            if (hopResp.status >= 300 && hopResp.status < 400) {
+                await hopResp.body?.cancel().catch(() => {});
+                const loc = hopResp.headers.get('location')?.trim() ?? '';
+                if (!loc || hop === 5) return { content: `讀取官方文件失敗（重導向無效或超過上限）：${cleanUrl}` };
+                let nextUrl: URL;
+                try {
+                    nextUrl = new URL(loc, currentUrl);
+                } catch {
+                    return { content: `讀取官方文件失敗（重導向網址無效）：${cleanUrl}` };
+                }
+                if ((nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') || !ALLOWED_OFFICIAL_HOSTS.has(nextUrl.hostname)) {
+                    return { content: `官方文件重導向至未授權網域（${nextUrl.hostname}），已中止讀取。` };
+                }
+                currentUrl = nextUrl.toString();
+                continue;
+            }
+            resp = hopResp;
+            break;
+        }
+        if (!resp || !resp.ok) {
+            await resp?.body?.cancel().catch(() => {});
+            return { content: `讀取官方文件失敗（HTTP ${resp?.status ?? 0}）：${cleanUrl}` };
+        }
+        const body = await readFetchBodyWithLimit(resp, MAX_FETCH_BYTES, 'truncate');
+        const html = body.raw.toString('utf8');
         const title = extractTitle(html, cleanUrl);
         const markdown = htmlFragmentToMarkdown(mainHtmlSection(html));
         await this.store.setCachedDoc({ source: 'official_doc', docKey: cleanUrl, title, url: cleanUrl, content: markdown, ttlSeconds: OFFICIAL_DOC_TTL_SEC });
@@ -990,80 +1040,37 @@ export class MentionQaTools {
     async fetchWebpage(args: { url?: string; focus_keywords?: string }): Promise<ToolResult> {
         const cleanUrl = String(args.url ?? '').trim();
         const focus = String(args.focus_keywords ?? '');
-        const check = await isSafePublicUrl(cleanUrl);
-        if (!check.ok) return { content: `無法讀取網址（安全防護攔截）：${check.reason}` };
-
         const cached = await this.store.getCachedDoc('web_page', cleanUrl);
         if (cached) {
             const excerpt = extractFocusedExcerpt(cached.content, focus, 5000);
             return {
-                content: `網頁：${cached.title}\n網址：${cleanUrl}\n\n${excerpt}`,
-                citations: [{ title: cached.title, url: cleanUrl, sourceType: 'web', snippet: excerpt.slice(0, 160).replace(/\n/g, ' ') }],
+                content: `網頁：${cached.title}\n網址：${cached.url || cleanUrl}\n\n${excerpt}`,
+                citations: [{ title: cached.title, url: cached.url || cleanUrl, sourceType: 'web', snippet: excerpt.slice(0, 160).replace(/\n/g, ' ') }],
             };
         }
 
-        const resp = await this.fetchFn(cleanUrl, { headers: { 'User-Agent': USER_AGENT }, redirect: 'follow', signal: AbortSignal.timeout(8000) });
-        const finalCheck = await isSafePublicUrl(resp.url || cleanUrl);
-        if (!finalCheck.ok) return { content: `重導向網址遭安全防護攔截：${finalCheck.reason}` };
-        if (!resp.ok) return { content: `讀取網頁失敗（HTTP ${resp.status}）：${cleanUrl}` };
-        const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
-        if (!ct.includes('html') && !ct.includes('text')) return { content: `不支援的內容格式（${ct}）：${cleanUrl}` };
-        const buf = Buffer.from(await resp.arrayBuffer()).subarray(0, MAX_FETCH_BYTES);
-        const html = buf.toString('utf8');
-        const title = extractTitle(html, cleanUrl);
+        const res = await this.safeFetchFn(cleanUrl, {
+            headers: { 'User-Agent': USER_AGENT },
+            maxBytes: MAX_FETCH_BYTES,
+            timeoutMs: 8000,
+            acceptContentType: (ct) => ct.includes('html') || ct.includes('text'),
+        });
+        if (!res.ok) {
+            if (res.blocked) return { content: `無法讀取網址（安全防護攔截）：${res.reason}` };
+            if (res.unsupportedContentType !== undefined) return { content: `不支援的內容格式（${res.unsupportedContentType}）：${cleanUrl}` };
+            if (res.status !== undefined) return { content: `讀取網頁失敗（HTTP ${res.status}）：${cleanUrl}` };
+            return { content: `讀取網頁失敗（${res.reason}）：${cleanUrl}` };
+        }
+        const html = res.body.toString('utf8');
+        const targetUrl = res.finalUrl || cleanUrl;
+        const title = extractTitle(html, targetUrl);
         const markdown = htmlFragmentToMarkdown(mainHtmlSection(html));
-        await this.store.setCachedDoc({ source: 'web_page', docKey: cleanUrl, title, url: cleanUrl, content: markdown, ttlSeconds: WEB_PAGE_TTL_SEC });
+        await this.store.setCachedDoc({ source: 'web_page', docKey: cleanUrl, title, url: targetUrl, content: markdown, ttlSeconds: WEB_PAGE_TTL_SEC });
         const excerpt = extractFocusedExcerpt(markdown, focus, 5000);
         return {
-            content: `網頁：${title}\n網址：${cleanUrl}\n\n${excerpt}`,
-            citations: [{ title, url: cleanUrl, sourceType: 'web', snippet: excerpt.slice(0, 160).replace(/\n/g, ' ') }],
+            content: `網頁：${title}\n網址：${targetUrl}\n\n${excerpt}`,
+            citations: [{ title, url: targetUrl, sourceType: 'web', snippet: excerpt.slice(0, 160).replace(/\n/g, ' ') }],
         };
-    }
-
-    async searchSlackHistory(args: { query?: string; channel_id?: string; limit?: number }): Promise<ToolResult> {
-        const q = String(args.query ?? '').trim();
-        const limit = Number(args.limit ?? 6) || 6;
-        if (!q) return { content: '查詢字串不可為空。' };
-
-        if (this.slackUserToken?.startsWith('xoxp-')) {
-            try {
-                const resp = await this.fetchFn(
-                    `https://slack.com/api/search.messages?query=${encodeURIComponent(q)}&count=${limit}`,
-                    { headers: { Authorization: `Bearer ${this.slackUserToken}` }, signal: AbortSignal.timeout(8000) },
-                );
-                if (resp.ok) {
-                    const data = (await resp.json()) as {
-                        ok?: boolean;
-                        messages?: { matches?: Array<{ channel?: { name?: string }; username?: string; text?: string; permalink?: string }> };
-                    };
-                    const matches = data.ok ? (data.messages?.matches ?? []) : [];
-                    if (matches.length) {
-                        const lines = [`Slack 歷史訊息搜尋結果（查詢：${q}）：`];
-                        const citations: Citation[] = [];
-                        matches.slice(0, limit).forEach((m, i) => {
-                            const ch = m.channel?.name || 'channel';
-                            const user = m.username || 'member';
-                            const text = String(m.text ?? '').replace(/\n/g, ' ').slice(0, 300);
-                            const link = String(m.permalink ?? '');
-                            lines.push(`${i + 1}. [#${ch}] @${user}: ${text}${link ? ` (${link})` : ''}`);
-                            if (link) citations.push({ title: `Slack #${ch} (${user})`, url: link, sourceType: 'slack_history', snippet: text.slice(0, 140) });
-                        });
-                        return { content: lines.join('\n'), citations };
-                    }
-                }
-            } catch {
-                // fall back to MongoDB messages archive
-            }
-        }
-
-        const hits = await this.store.searchSlackMessages(q, args.channel_id, limit);
-        if (!hits.length) return { content: `Slack 歷史訊息中找不到與「${q}」相關的學長姐回覆。` };
-        const lines = [`Slack 歷史討論搜尋結果（查詢：${q}，來源：MongoDB 訊息封存）：`];
-        hits.forEach((h, i) => {
-            const kind = h.ts !== h.threadTs ? '討論串回覆' : '主訊息';
-            lines.push(`${i + 1}. [<#${h.channel}> / ${kind}] <@${h.user}>: ${h.text.replace(/\n/g, ' ').slice(0, 350)}`);
-        });
-        return { content: lines.join('\n'), citations: [] };
     }
 
     async executeTool(name: string, args: Record<string, unknown>): Promise<ToolResult> {
@@ -1077,7 +1084,6 @@ export class MentionQaTools {
             case 'read_official_doc': return this.readOfficialDoc(args);
             case 'search_web': return this.searchWeb(args);
             case 'fetch_webpage': return this.fetchWebpage(args);
-            case 'search_slack_history': return this.searchSlackHistory(args);
             default: return { content: `找不到工具：\`${name}\`。` };
         }
     }
@@ -1087,15 +1093,25 @@ export class MentionQaTools {
     }
 }
 
+function normalizeAllowedUrl(raw: string): string | null {
+    try {
+        return new URL(raw.trim()).toString();
+    } catch {
+        return null;
+    }
+}
+
 export class ToolSession {
     citationsByUrl = new Map<string, Citation>();
     readUrls: string[] = [];
     toolsUsed: string[] = [];
+    private allowedFetchUrls = new Set<string>();
 
     constructor(private tools: MentionQaTools, private timeoutMs: number) {}
 
-    private recordCitations(citations: Citation[] | undefined, isRead: boolean): void {
+    private recordCitations(toolName: string, citations: Citation[] | undefined, isRead: boolean): void {
         if (!citations) return;
+        const allowFetch = SEARCH_FETCHABLE_TOOLS.has(toolName);
         for (const c of citations) {
             if (!c.url) continue;
             const prev = this.citationsByUrl.get(c.url);
@@ -1103,6 +1119,10 @@ export class ToolSession {
                 this.citationsByUrl.set(c.url, c);
             }
             if (isRead && !this.readUrls.includes(c.url)) this.readUrls.push(c.url);
+            if (allowFetch) {
+                const norm = normalizeAllowedUrl(c.url);
+                if (norm) this.allowedFetchUrls.add(norm);
+            }
         }
     }
 
@@ -1140,6 +1160,13 @@ export class ToolSession {
             return `工具 \`${name}\` JSON 參數解析失敗：${(err as Error).message}`;
         }
 
+        if (name === 'fetch_webpage') {
+            const norm = normalizeAllowedUrl(String(args.url ?? ''));
+            if (!norm || !this.allowedFetchUrls.has(norm)) {
+                return '基於安全限制，`fetch_webpage` 僅能讀取本次搜尋結果回傳的公開網址，請先使用 `search_web` 搜尋後再讀取結果連結。';
+            }
+        }
+
         let timer: NodeJS.Timeout | undefined;
         try {
             const res = await Promise.race([
@@ -1148,7 +1175,7 @@ export class ToolSession {
                     timer = setTimeout(() => reject(new Error('TIMEOUT')), this.timeoutMs);
                 }),
             ]);
-            this.recordCitations(res.citations, READ_TOOLS.has(name));
+            this.recordCitations(name, res.citations, READ_TOOLS.has(name));
             return res.content;
         } catch (err) {
             if ((err as Error).message === 'TIMEOUT') {

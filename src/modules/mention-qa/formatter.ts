@@ -17,7 +17,29 @@ const MD_BOLD_RE = /\*\*([^*\n]+?)\*\*/g;
 const MD_DOUBLE_UNDER_RE = /__([^_\n]+?)__/g;
 const DETAILS_DELIM_RE = /^[ \t]*(?:===|---)\s*DETAILS\s*(?:===|---)[ \t]*$/im;
 
-const TEAM_SOURCE_TYPES = new Set(['team_wiki', 'slack_history']);
+const TEAM_SOURCE_TYPES = new Set(['team_wiki']);
+
+const SLACK_BROADCAST_TOKEN_RE = /<!(?:channel|here|everyone)(?:\|[^>]*)?>/gi;
+const SLACK_SPECIAL_TOKEN_RE = /<!(?:subteam\^[^>]+|date\^[^>]+|[a-z][^>]*)>/gi;
+const SLACK_USER_TOKEN_RE = /<@[UW][A-Z0-9]+(?:\|[^>]*)?>/g;
+
+/** Strip Slack mention/broadcast/special tokens from model-generated output outside code spans. */
+export function sanitizeModelOutput(text: string): string {
+    if (!text) return '';
+    const parts = text.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+    return parts
+        .map((part, idx) => {
+            if (idx % 2 === 1) return part;
+            return part
+                .replace(SLACK_BROADCAST_TOKEN_RE, '')
+                .replace(SLACK_SPECIAL_TOKEN_RE, '')
+                .replace(SLACK_USER_TOKEN_RE, '')
+                .replace(/[ \t]{2,}/g, ' ')
+                .replace(/^[ \t]+$/gm, '');
+        })
+        .join('')
+        .trim();
+}
 
 /** Same Taiwan Traditional Chinese engineering terms as the v3 specification. */
 const RAW_TERMINOLOGY_FIXES: ReadonlyArray<readonly [string, string]> = [

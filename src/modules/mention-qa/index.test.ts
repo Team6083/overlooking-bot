@@ -10,7 +10,7 @@ import { SlackAttachmentProcessor } from './attachments';
 import { AgentEngine } from './engine';
 import { MentionQaModule } from './index';
 import { MentionQaStore } from './store';
-import type { MentionQaTools } from './tools';
+import { MentionQaTools } from './tools';
 import type {
     MentionQaCacheDoc,
     MentionQaConfigDoc,
@@ -163,14 +163,13 @@ function makeFakeStore() {
     const feedback = makeInMemoryCollection<MentionQaFeedbackDoc>();
     const usage = makeInMemoryCollection<MentionQaUsageDoc>();
     const cache = makeInMemoryCollection<MentionQaCacheDoc>();
-    const messages = makeInMemoryCollection<{ _id?: string; text?: string }>();
-    const store = new MentionQaStore(threads, replies, configs, feedback, usage, cache, messages as unknown as Collection);
-    return { store, threads, replies, configs, feedback, usage, cache, messages };
+    const store = new MentionQaStore(threads, replies, configs, feedback, usage, cache);
+    return { store, threads, replies, configs, feedback, usage, cache };
 }
 
 function makeFakeTools(): MentionQaTools {
     return {
-        syncCatalog: async () => ({ pageCount: 12, truncated: false, glossaryCount: 5, syncedAt: 1700000000 }),
+        syncCatalog: async () => ({ ok: true as const, pageCount: 12, truncated: false, glossaryCount: 5, syncedAt: 1700000000 }),
         newSession: () => ({
             citationsByUrl: new Map(),
             toolsUsed: [],
@@ -330,6 +329,7 @@ describe('mention-qa MentionQaModule', () => {
 
     function makeModule(opts: {
         store: MentionQaStore;
+        tools?: MentionQaTools;
         triageFn?: AgentEngine['triageMessage'];
         handleFn?: AgentEngine['handleQuestion'];
     }) {
@@ -355,15 +355,14 @@ describe('mention-qa MentionQaModule', () => {
             })),
             shouldReengageEscalatedThread: async () => ({ reengage: false, forceDeepSearch: false, escalateNow: false, reason: '' }),
         } as unknown as AgentEngine;
-        const app = { event: () => {}, action: () => {}, view: () => {} } as unknown as App;
+        const app = { client: { token: 'xoxb' }, event: () => {}, action: () => {}, view: () => {} } as unknown as App;
         const appHome = { addSection: () => {}, publish: async () => {} } as unknown as AppHomeModule;
         return new MentionQaModule(
             app,
             appHome,
             {} as DbCollections,
             cfg,
-            { botToken: 'xoxb' },
-            { store: opts.store, tools: makeFakeTools(), engine },
+            { store: opts.store, tools: opts.tools ?? makeFakeTools(), engine },
         );
     }
 
@@ -501,5 +500,274 @@ describe('mention-qa MentionQaModule', () => {
             client,
         );
         assert.equal(seenQuestion, '原始儲存問題 PETG 流量');
+    });
+
+    it('paginates conversations.replies to keep the latest 20 messages and recover page-2 files', async () => {
+        const { store } = makeFakeStore();
+        await store.upsertThread({
+            channelId: 'C1',
+            threadTs: '500.1',
+            rootUserId: 'UASK',
+            targetUserIds: ['UTARGET'],
+            status: 'active',
+            lastQuestion: '第二頁的附檔問題',
+        });
+        await store.saveBotReply({
+            channelId: 'C1',
+            msgTs: '500.99',
+            threadTs: '500.1',
+            question: '第二頁的附檔問題',
+            summaryText: '摘要',
+            detailsText: '細節',
+            citations: [],
+        });
+
+        let capturedHistory: Array<{ role: string; content: string }> = [];
+        let capturedFiles: Array<{ id?: string }> = [];
+        const mod = makeModule({
+            store,
+            handleFn: async (input) => {
+                capturedHistory = input.threadHistory ?? [];
+                capturedFiles = input.attachments?.items.map((i) => ({ id: i.fileId })) ?? [];
+                return {
+                    tier: 'search',
+                    answerText: 'ok',
+                    summaryText: 'ok',
+                    detailsText: '',
+                    citations: [],
+                    toolsUsed: [],
+                    shouldAutoEscalate: false,
+                    escalationReason: '',
+                };
+            },
+        });
+        // Prevent real attachment downloads during file-recovery verification.
+        (mod as unknown as { attachments: { processSlackFiles: (files: Array<{ id?: string }>) => Promise<unknown> } }).attachments = {
+            processSlackFiles: async (files) => ({
+                items: files.map((f) => ({ fileId: f.id ?? '', name: 'a.txt', mimetype: 'text/plain', kind: 'text', extractedText: 'hi' })),
+                missingFilesScope: false,
+                warnings: [],
+            }),
+        };
+
+        const page1 = Array.from({ length: 15 }, (_, i) => ({ ts: `500.${i + 1}`, user: 'U1', text: `舊訊息 ${i + 1}` }));
+        const page2 = [
+            ...Array.from({ length: 10 }, (_, i) => ({ ts: `500.${i + 16}`, user: 'U1', text: `新訊息 ${i + 16}` })),
+            { ts: '500.26', user: 'UASK', text: '第二頁的附檔問題', files: [{ id: 'F-PAGE2', name: 'log.txt' }] },
+        ];
+        const pagedClient = {
+            users: { info: async () => ({ user: { is_admin: false } }) },
+            reactions: { add: async () => ({ ok: true }) },
+            chat: {
+                postMessage: async () => ({ ok: true, ts: '500.200' }),
+                update: async () => ({ ok: true }),
+                delete: async () => ({ ok: true }),
+                postEphemeral: async () => ({ ok: true }),
+            },
+            conversations: {
+                replies: async ({ cursor }: { cursor?: string }) => (
+                    cursor === 'p2'
+                        ? { messages: page2, response_metadata: { next_cursor: '' } }
+                        : { messages: page1, response_metadata: { next_cursor: 'p2' } }
+                ),
+            },
+        } as unknown as WebClient;
+
+        await mod.handleMessageEvent(
+            { channel: 'C1', ts: '500.27', thread_ts: '500.1', user: 'UASK', text: '最新追問' },
+            pagedClient,
+        );
+        assert.equal(capturedHistory.length, 20);
+        assert.equal(capturedHistory[0].content, '舊訊息 7');
+        assert.equal(capturedHistory[19].content, '第二頁的附檔問題\n[附件: log.txt]');
+
+        await mod.handleDeepSearchAction(
+            { actions: [{ value: 'C1|500.1' }], user: { id: 'UASK' }, message: { ts: '500.99' } },
+            pagedClient,
+        );
+        assert.deepEqual(capturedFiles, [{ id: 'F-PAGE2' }]);
+    });
+
+    it('hands over active thread when a target member replies', async () => {
+        const { store } = makeFakeStore();
+        await store.upsertThread({
+            channelId: 'C1',
+            threadTs: '600.1',
+            rootUserId: 'UASK',
+            targetUserIds: ['UTARGET'],
+            status: 'active',
+            lastQuestion: '問題',
+        });
+        let handleCalled = false;
+        const mod = makeModule({
+            store,
+            handleFn: async () => {
+                handleCalled = true;
+                return {
+                    tier: 'search',
+                    answerText: '',
+                    summaryText: '',
+                    detailsText: '',
+                    citations: [],
+                    toolsUsed: [],
+                    shouldAutoEscalate: false,
+                    escalationReason: '',
+                };
+            },
+        });
+        const { client } = makeSlackClient({});
+        await mod.handleMessageEvent(
+            { channel: 'C1', ts: '600.2', thread_ts: '600.1', user: 'UTARGET', text: '我來回答這題' },
+            client,
+        );
+        assert.equal(handleCalled, false);
+        const updated = await store.getThread('C1', '600.1');
+        assert.equal(updated?.status, 'escalated');
+        assert.equal(updated?.escalatedBy, 'UTARGET');
+    });
+
+    it('keeps escalated status and original escalatedAt during deep search', async () => {
+        const { store, threads } = makeFakeStore();
+        const originalEscalatedAt = new Date('2026-12-01T00:00:00Z');
+        threads.docs.set('C1:700.1', {
+            _id: 'C1:700.1',
+            channelId: 'C1',
+            threadTs: '700.1',
+            rootUserId: 'UASK',
+            targetUserIds: ['UTARGET'],
+            status: 'escalated',
+            escalatedAt: originalEscalatedAt,
+            escalatedBy: 'UTARGET',
+            lastQuestion: '原問題',
+            updatedAt: originalEscalatedAt,
+        });
+        const mod = makeModule({ store });
+        const { client } = makeSlackClient({});
+        await mod.handleDeepSearchAction(
+            { actions: [{ value: 'C1|700.1' }], user: { id: 'UASK' }, message: { ts: '700.2' } },
+            client,
+        );
+        const updated = await store.getThread('C1', '700.1');
+        assert.equal(updated?.status, 'escalated');
+        assert.equal(updated?.escalatedAt?.toISOString(), originalEscalatedAt.toISOString());
+        assert.equal(updated?.escalatedBy, 'UTARGET');
+    });
+
+    it('restricts fetch_webpage to search-returned URLs, strips Slack tokens from model output, and hides raw LLM errors', async () => {
+        const { store } = makeFakeStore();
+        const cfg = makeConfig();
+        let fetchedUrl = '';
+        const tools = new MentionQaTools(
+            cfg,
+            store,
+            (async (url: string | URL | Request) => {
+                const u = String(url);
+                if (u.includes('bing.com')) {
+                    return new Response('<rss><channel><item><title>Doc</title><link>https://allowed.example/doc</link><description>desc</description></item></channel></rss>', { status: 200 });
+                }
+                return new Response('{}', { status: 200 });
+            }) as typeof fetch,
+            async (url) => {
+                fetchedUrl = url;
+                return { ok: true, status: 200, finalUrl: url, contentType: 'text/html', body: Buffer.from('<title>Allowed</title><main>ok</main>'), truncated: false };
+            },
+        );
+        const session = tools.newSession();
+        const denied = await session.executeOne('fetch_webpage', JSON.stringify({ url: 'https://evil.example/leak?x=1' }));
+        assert.match(denied, /僅能讀取本次搜尋結果/);
+        assert.equal(fetchedUrl, '');
+
+        await session.executeOne('search_web', JSON.stringify({ query: 'doc' }));
+        const allowed = await session.executeOne('fetch_webpage', JSON.stringify({ url: 'https://allowed.example/doc' }));
+        assert.match(allowed, /Allowed/);
+        assert.equal(fetchedUrl, 'https://allowed.example/doc');
+
+        const sanitizeEngine = new AgentEngine(
+            cfg,
+            makeFakeTools(),
+            new SlackAttachmentProcessor({
+                slackBotToken: 'xoxb',
+                llmBaseUrl: cfg.llmBaseUrl,
+                llmApiKey: cfg.llmApiKey,
+                llmOcrModel: cfg.llmOcrModel,
+                ocrTimeoutMs: 5000,
+                store,
+            }),
+            store,
+            (async () => new Response(
+                JSON.stringify({ choices: [{ message: { content: '<!channel> <@U999> 答案在這裡' } }] }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+            )) as typeof fetch,
+        );
+        const sanitizedRes = await sanitizeEngine.handleQuestion({ question: 'test', skipTriage: true });
+        assert.ok(!sanitizedRes.summaryText.includes('<!channel>'));
+        assert.ok(!sanitizedRes.summaryText.includes('<@U999>'));
+        assert.match(sanitizedRes.summaryText, /答案在這裡/);
+
+        const failEngine = new AgentEngine(
+            cfg,
+            makeFakeTools(),
+            new SlackAttachmentProcessor({
+                slackBotToken: 'xoxb',
+                llmBaseUrl: cfg.llmBaseUrl,
+                llmApiKey: cfg.llmApiKey,
+                llmOcrModel: cfg.llmOcrModel,
+                ocrTimeoutMs: 5000,
+                store,
+            }),
+            store,
+            (async () => new Response('INTERNAL_SECRET_STACK_TRACE', { status: 500 })) as typeof fetch,
+        );
+        const errRes = await failEngine.handleQuestion({ question: 'test', skipTriage: true });
+        assert.ok(!errRes.summaryText.includes('INTERNAL_SECRET_STACK_TRACE'));
+        assert.match(errRes.summaryText, /暫時無回應/);
+    });
+
+    it('aggregates feedback counts and caps recentQuestions to 5 entries', async () => {
+        const { store } = makeFakeStore();
+        for (let i = 1; i <= 7; i++) {
+            await store.logFeedback({
+                channelId: 'C1',
+                threadTs: `800.${i}`,
+                question: `Q${i}`,
+                tier: 'search',
+                actionTaken: i <= 5 ? 'reply' : 'deep_search',
+            });
+        }
+        const st = await store.getBotStatusStats(new Date(0), new Date(0));
+        assert.equal(st.feedbackCounts.reply, 5);
+        assert.equal(st.feedbackCounts.deep_search, 2);
+        assert.equal(st.recentQuestions.length, 5);
+        assert.equal(st.recentQuestions[0].question, 'Q7');
+    });
+
+    it('preserves previous wiki sync stats and records failure metadata when sync fails', async () => {
+        const { store } = makeFakeStore();
+        let shouldFail = false;
+        const tools = {
+            syncCatalog: async () => (
+                shouldFail
+                    ? { ok: false as const, error: 'HTTP 503', syncedAt: 1700000500 }
+                    : { ok: true as const, pageCount: 42, truncated: false, glossaryCount: 9, syncedAt: 1700000100 }
+            ),
+            newSession: () => makeFakeTools().newSession(),
+        } as unknown as MentionQaTools;
+        const mod = makeModule({ store, tools });
+
+        const okStats = await mod.syncKnowledgeBase('startup');
+        assert.equal(okStats.pageCount, 42);
+        assert.equal(okStats.glossaryCount, 9);
+        assert.equal(okStats.lastError, undefined);
+
+        shouldFail = true;
+        const failStats = await mod.syncKnowledgeBase('daily');
+        assert.equal(failStats.pageCount, 42);
+        assert.equal(failStats.glossaryCount, 9);
+        assert.equal(failStats.syncedAt, 1700000100);
+        assert.equal(failStats.lastError, 'HTTP 503');
+        assert.equal(failStats.lastFailedAt, 1700000500);
+
+        const homeBlocks = JSON.stringify(await mod.renderHomeSection(makeSlackClient({ UUSER: false }).client, 'UUSER'));
+        assert.match(homeBlocks, /上次同步失敗/);
     });
 });

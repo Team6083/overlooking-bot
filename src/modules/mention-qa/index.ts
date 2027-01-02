@@ -23,6 +23,9 @@ type View = types.View;
 const ADMIN_CACHE_TTL_MS = 5 * 60 * 1000;
 const DEDUP_MAX = 600;
 const MAX_SLEEP_MS = 30 * 60 * 1000;
+const THREAD_PAGE_LIMIT = 200;
+const MAX_THREAD_PAGES = 10;
+const MAX_THREAD_CONTEXT = 20;
 const MENTION_RE = /<@([A-Z0-9]+)>/g;
 const IGNORED_SUBTYPES = new Set([
     'bot_message',
@@ -81,7 +84,6 @@ export class MentionQaModule {
         private appHome: AppHomeModule,
         collections: DbCollections,
         private config: MentionQaConfig,
-        slackTokens: { botToken: string; userToken?: string },
         deps: MentionQaDeps = {},
     ) {
         this.store = deps.store ?? new MentionQaStore(
@@ -91,11 +93,10 @@ export class MentionQaModule {
             collections.mentionQaFeedback,
             collections.mentionQaUsage,
             collections.mentionQaCache,
-            collections.messages,
         );
-        this.tools = deps.tools ?? new MentionQaTools(config, this.store, slackTokens.userToken);
+        this.tools = deps.tools ?? new MentionQaTools(config, this.store);
         this.attachments = deps.attachments ?? new SlackAttachmentProcessor({
-            slackBotToken: slackTokens.botToken,
+            slackBotToken: app.client.token,
             llmBaseUrl: config.llmBaseUrl,
             llmApiKey: config.llmApiKey,
             llmOcrModel: config.llmOcrModel,
@@ -170,14 +171,36 @@ export class MentionQaModule {
     async syncKnowledgeBase(trigger: string): Promise<WikiSyncStats> {
         if (this.syncInFlight) return this.syncInFlight;
         const task = (async () => {
-            const base = await this.tools.syncCatalog();
-            const stats: WikiSyncStats = {
-                ...base,
-                trigger,
-                ...(this.config.dailySyncEnabled
-                    ? { nextAutoSyncAt: msUntilNextDailySync(this.config.dailySyncHour, this.config.dailySyncMinute, this.config.dailySyncTimeZone).nextTimestampSec }
-                    : {}),
-            };
+            const [prev, res] = await Promise.all([
+                this.store.getWikiSyncStats(),
+                this.tools.syncCatalog(),
+            ]);
+            const nextAutoSyncAt = this.config.dailySyncEnabled
+                ? msUntilNextDailySync(this.config.dailySyncHour, this.config.dailySyncMinute, this.config.dailySyncTimeZone).nextTimestampSec
+                : undefined;
+
+            const stats: WikiSyncStats = res.ok
+                ? {
+                    pageCount: res.pageCount,
+                    truncated: res.truncated,
+                    glossaryCount: res.glossaryCount,
+                    syncedAt: res.syncedAt,
+                    trigger,
+                    ...(nextAutoSyncAt !== undefined ? { nextAutoSyncAt } : {}),
+                }
+                : {
+                    pageCount: prev?.pageCount ?? 0,
+                    truncated: prev?.truncated ?? false,
+                    glossaryCount: prev?.glossaryCount ?? 0,
+                    syncedAt: prev?.syncedAt ?? 0,
+                    trigger,
+                    ...(nextAutoSyncAt !== undefined ? { nextAutoSyncAt } : {}),
+                    lastError: res.error,
+                    lastFailedAt: res.syncedAt,
+                };
+            if (!res.ok) {
+                console.warn(`mention-qa wiki sync (${trigger}) failed:`, res.error);
+            }
             await this.store.saveWikiSyncStats(stats);
             return stats;
         })();
@@ -253,6 +276,9 @@ export class MentionQaModule {
             ? `CMS Robotics Wiki（頁面 ${syncStats.pageCount}${syncStats.truncated ? '＋' : ''}、詞彙 ${syncStats.glossaryCount}）`
             : 'CMS Robotics Wiki（尚未完成首次目錄同步）';
         const syncTime = syncStats?.syncedAt ? slackDate(syncStats.syncedAt) : '尚未同步';
+        const syncFailLabel = syncStats?.lastError
+            ? `｜:warning: 上次同步失敗${syncStats.lastFailedAt ? `（${slackDate(syncStats.lastFailedAt)}）` : ''}`
+            : '';
         const autoLabel = this.config.dailySyncEnabled
             ? `｜每日 ${String(this.config.dailySyncHour).padStart(2, '0')}:${String(this.config.dailySyncMinute).padStart(2, '0')} 自動同步`
             : '';
@@ -275,7 +301,7 @@ export class MentionQaModule {
                     text: (
                         `:robot_face: *提及代答與知識庫*\n${globalStatus}\n`
                         + `*代答名單：* 啟用：${targetsStr}\n`
-                        + `*知識庫：* ${wikiLabel} ＋ Bambu Lab 官方 Wiki ＋ FRC 官方文件｜上次同步 ${syncTime}${autoLabel}`
+                        + `*知識庫：* ${wikiLabel} ＋ Bambu Lab 官方 Wiki ＋ FRC 官方文件｜上次同步 ${syncTime}${syncFailLabel}${autoLabel}`
                     ),
                 },
             },
@@ -350,7 +376,7 @@ export class MentionQaModule {
                             + `*今日：* \`${st.usageToday.totalTokens.toLocaleString()}\`（\`${st.usageToday.calls}\` 次）\n`
                             + `• *Winlab API 額度：* ${budgetLine}\n`
                             + `• *服務概況：* 討論串 \`${st.threadsTotal}\`（進行中 \`${st.threadsActive}\`／已轉交 \`${st.threadsEscalated}\`）`
-                            + `｜回覆 \`${st.botRepliesCount}\`｜轉交 \`${escalations}\`｜已封存訊息 \`${st.slackMessagesCount}\` 則｜運行 \`${uptimeStr}\``
+                            + `｜回覆 \`${st.botRepliesCount}\`｜轉交 \`${escalations}\`｜運行 \`${uptimeStr}\``
                         ),
                     },
                 },
@@ -421,8 +447,8 @@ export class MentionQaModule {
                             ':robot_face: *系統與總開關狀態*\n'
                             + `• *總開關：* ${switchDesc}\n`
                             + `• *運行時長：* \`${uptimeStr}\`｜*代答啟用人數：* \`${st.enabledTargetsCount}\`\n`
-                            + `• *知識庫：* Wiki \`${syncStats?.pageCount ?? 0}\` 頁 / 詞彙 \`${syncStats?.glossaryCount ?? 0}\` 筆 / 快取 \`${st.docCacheCount}\` 筆 / 已封存訊息 \`${st.slackMessagesCount}\` 則\n`
-                            + `• *上次同步：* ${syncStats?.syncedAt ? slackDate(syncStats.syncedAt) : '尚未同步'}｜*下次自動同步：* ${syncStats?.nextAutoSyncAt ? slackDate(syncStats.nextAutoSyncAt) : '未啟用'}`
+                            + `• *知識庫：* Wiki \`${syncStats?.pageCount ?? 0}\` 頁 / 詞彙 \`${syncStats?.glossaryCount ?? 0}\` 筆 / 快取 \`${st.docCacheCount}\` 筆\n`
+                            + `• *上次同步：* ${syncStats?.syncedAt ? slackDate(syncStats.syncedAt) : '尚未同步'}${syncStats?.lastError ? `（:warning: 最近一次失敗${syncStats.lastFailedAt ? `：${slackDate(syncStats.lastFailedAt)}` : ''}）` : ''}｜*下次自動同步：* ${syncStats?.nextAutoSyncAt ? slackDate(syncStats.nextAutoSyncAt) : '未啟用'}`
                         ),
                     },
                 },
@@ -614,23 +640,48 @@ export class MentionQaModule {
 
     // ---------- Message Pipeline ----------
 
+    private async paginateThreadReplies(
+        client: WebClient,
+        channel: string,
+        threadTs: string,
+        onPage: (messages: Array<Record<string, unknown>>) => void,
+    ): Promise<void> {
+        let cursor: string | undefined;
+        for (let page = 0; page < MAX_THREAD_PAGES; page++) {
+            const resp = await client.conversations.replies({
+                channel,
+                ts: threadTs,
+                limit: THREAD_PAGE_LIMIT,
+                ...(cursor ? { cursor } : {}),
+            });
+            onPage((resp.messages ?? []) as Array<Record<string, unknown>>);
+            const next = resp.response_metadata?.next_cursor?.trim();
+            if (!next) break;
+            cursor = next;
+        }
+    }
+
     private async fetchThreadContext(client: WebClient, channel: string, threadTs: string, excludeTs?: string): Promise<ChatThreadMessage[]> {
         const history: ChatThreadMessage[] = [];
         try {
-            const resp = await client.conversations.replies({ channel, ts: threadTs, limit: 20 });
-            for (const m of resp.messages ?? []) {
-                const mts = String(m.ts ?? '');
-                if (excludeTs && mts === excludeTs) continue;
-                let txt = String(m.text ?? '').trim();
-                const files = (m.files ?? []) as SlackFileInput[];
-                if (files.length) {
-                    const tag = `[附件: ${files.slice(0, 5).map((f) => f.name || f.title || 'attachment').join(', ')}]`;
-                    txt = txt ? `${txt}\n${tag}` : tag;
+            await this.paginateThreadReplies(client, channel, threadTs, (messages) => {
+                for (const m of messages) {
+                    const mts = String(m.ts ?? '');
+                    if (excludeTs && mts === excludeTs) continue;
+                    let txt = String(m.text ?? '').trim();
+                    const files = (m.files ?? []) as SlackFileInput[];
+                    if (files.length) {
+                        const tag = `[附件: ${files.slice(0, 5).map((f) => f.name || f.title || 'attachment').join(', ')}]`;
+                        txt = txt ? `${txt}\n${tag}` : tag;
+                    }
+                    if (!txt) continue;
+                    const isBot = Boolean(m.bot_id) || (Boolean(this.botUserId) && m.user === this.botUserId);
+                    history.push({ role: isBot ? 'assistant' : 'user', content: txt });
                 }
-                if (!txt) continue;
-                const isBot = Boolean(m.bot_id) || (Boolean(this.botUserId) && m.user === this.botUserId);
-                history.push({ role: isBot ? 'assistant' : 'user', content: txt });
-            }
+                if (history.length > MAX_THREAD_CONTEXT) {
+                    history.splice(0, history.length - MAX_THREAD_CONTEXT);
+                }
+            });
         } catch (err) {
             console.warn('mention-qa conversations.replies failed:', slackErrorCode(err));
         }
@@ -709,7 +760,12 @@ export class MentionQaModule {
             return;
         }
 
-        if (state.targetUserIds.includes(userId)) return;
+        if (state.targetUserIds.includes(userId)) {
+            if (state.status === 'active') {
+                await this.store.markEscalated(channelId, threadTs, userId);
+            }
+            return;
+        }
 
         const hist = await this.fetchThreadContext(client, channelId, threadTs, ts);
         if (state.status === 'active') {
@@ -826,12 +882,13 @@ export class MentionQaModule {
                 threadTs: input.threadTs,
             });
         } catch (err) {
+            console.error('mention-qa handleQuestion failed:', err);
             await this.addReaction(client, input.channelId, reactionTs, 'warning');
             if (placeholderTs) {
                 await client.chat.update({
                     channel: input.channelId,
                     ts: placeholderTs,
-                    text: `抱歉，查詢過程中發生未預期錯誤（${(err as Error).message}），請稍後重試或通知負責成員協助。`,
+                    text: '抱歉，查詢過程中發生未預期錯誤，請稍後重試或通知負責成員協助。',
                 });
             }
             return;
@@ -887,15 +944,17 @@ export class MentionQaModule {
         }
 
         await this.addReaction(client, input.channelId, reactionTs, 'white_check_mark');
+        const existingThread = await this.store.getThread(input.channelId, input.threadTs);
+        const keepEscalated = existingThread?.status === 'escalated';
         await this.store.upsertThread({
             channelId: input.channelId,
             threadTs: input.threadTs,
             rootUserId: input.askerUserId,
             targetUserIds: input.targetUserIds,
-            status: result.shouldAutoEscalate ? 'escalated' : 'active',
+            status: (result.shouldAutoEscalate || keepEscalated) ? 'escalated' : 'active',
             lastBotTs: botMsgTs || undefined,
             lastQuestion: cleanQ,
-            escalatedBy: result.shouldAutoEscalate ? 'system' : undefined,
+            escalatedBy: result.shouldAutoEscalate && !keepEscalated ? 'system' : undefined,
         });
         await this.store.logFeedback({
             channelId: input.channelId,
@@ -1041,21 +1100,25 @@ export class MentionQaModule {
 
     private async recoverFilesForQuestion(client: WebClient, channelId: string, threadTs: string, question: string): Promise<SlackFileInput[]> {
         if (!question) return [];
+        let latestFiles: SlackFileInput[] = [];
+        const norm = question.trim();
         try {
-            const resp = await client.conversations.replies({ channel: channelId, ts: threadTs, limit: 20 });
-            const norm = question.trim();
-            for (const m of [...(resp.messages ?? [])].reverse()) {
-                if (m.bot_id || (this.botUserId && m.user === this.botUserId)) continue;
-                const files = (m.files ?? []) as SlackFileInput[];
-                if (!files.length) continue;
-                let txt = String(m.text ?? '').trim();
-                if (this.botUserId) txt = txt.split(`<@${this.botUserId}>`).join('').trim();
-                if (txt === norm || (norm === FILE_ONLY_FALLBACK_Q && !txt)) return files;
-            }
-        } catch {
-            // ignore
+            await this.paginateThreadReplies(client, channelId, threadTs, (messages) => {
+                for (const m of messages) {
+                    if (m.bot_id || (this.botUserId && m.user === this.botUserId)) continue;
+                    const files = (m.files ?? []) as SlackFileInput[];
+                    if (!files.length) continue;
+                    let txt = String(m.text ?? '').trim();
+                    if (this.botUserId) txt = txt.split(`<@${this.botUserId}>`).join('').trim();
+                    if (txt === norm || (norm === FILE_ONLY_FALLBACK_Q && !txt)) {
+                        latestFiles = files;
+                    }
+                }
+            });
+        } catch (err) {
+            console.warn('mention-qa recoverFilesForQuestion failed:', slackErrorCode(err));
         }
-        return [];
+        return latestFiles;
     }
 
     async handleDeepSearchAction(body: Record<string, unknown>, client: WebClient): Promise<void> {

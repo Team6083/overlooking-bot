@@ -1,6 +1,6 @@
 import type { MentionQaConfig } from '../../config';
 import { attachmentAgentContext, attachmentTriageSummary, SlackAttachmentProcessor } from './attachments';
-import { splitSummaryAndDetails } from './formatter';
+import { sanitizeModelOutput, splitSummaryAndDetails } from './formatter';
 import { buildAgentSystemPrompt, buildDeepSearchAddendum, ESCALATED_FOLLOWUP_PROMPT, TRIAGE_SYSTEM_PROMPT } from './prompts';
 import type { MentionQaStore } from './store';
 import { MentionQaTools, TOOL_SCHEMAS } from './tools';
@@ -23,12 +23,14 @@ export const IGNORE_PATTERNS: RegExp[] = [
 ];
 
 const MENTION_STRIP_RE = /<@[A-Z0-9]+>/g;
+const INFO_QUESTION_RE = /(?:是誰|誰是|哪一位|哪位|怎麼聯絡|聯絡方式|叫什麼|是什麼|為何|為什麼|多少|怎麼設|怎麼用|在哪|哪裡|什麼時候)/;
 const ESCALATE_PATTERNS: RegExp[] = [
-    /(?:叫|找|請|通知|呼叫|轉交|換|讓).{0,6}(?:本人|真人|負責人|他本人|她本人)/,
-    /(?:請|叫|找|通知|呼叫|轉交).{0,4}(?:學長姐|學長|學姐).{0,4}(?:來|回答|回覆|處理|看|親自)/,
-    /(?:本人|真人).{0,4}(?:來|回答|回覆|處理|看)/,
+    /(?:通知|呼叫|轉交給?|換(?:成)?)(?:一下|一次)?(?:他|她)?(?:本人|真人|負責人)/,
+    /(?:幫我|可以|麻煩|再)?(?:叫|找(?!不到)|請(?!問)|讓)(?:一下|一次)?(?:他|她)?(?:本人|真人)(?:$|來|回答|回覆|處理|看|親自|幫|講|說|回|嗎|吧|喔|呢|[!！?？。])/,
+    /(?:叫|找(?!不到)|請(?!問)|讓)(?:一下|一次)?負責人(?:來|回答|回覆|處理|看|親自|幫)/,
+    /(?:請(?!問)|叫|找(?!不到)|通知|呼叫|轉交給?|讓)(?:一下|一次)?(?:學長姐|學長|學姐)(?:來|回答|回覆|處理|看|親自)/,
+    /(?:本人|真人)(?:來|親自)?(?:回答|回覆|處理|看)|(?:本人|真人)來/,
 ];
-const TECH_GUARD_RE = /(?:流量|溫度|參數|怎麼設|是什麼|為何|為什麼|多少)/;
 
 function parseNum(v: string | null): number | undefined {
     if (v === null || v.trim() === '') return undefined;
@@ -67,9 +69,8 @@ export function matchesIgnorePattern(text: string): boolean {
 export function matchesExplicitEscalate(text: string): boolean {
     const clean = (text || '').replace(MENTION_STRIP_RE, '').trim();
     if (!clean || clean.length > 60) return false;
-    const hasDirectTarget = clean.includes('本人') || clean.includes('真人') || clean.includes('負責人');
-    if (!hasDirectTarget && TECH_GUARD_RE.test(clean)) return false;
-    if (!hasDirectTarget && ['上次', '說過', '教過', '寫的'].some((k) => clean.includes(k))) return false;
+    if (INFO_QUESTION_RE.test(clean)) return false;
+    if (['上次', '說過', '教過', '寫的'].some((k) => clean.includes(k))) return false;
     return ESCALATE_PATTERNS.some((pat) => pat.test(clean));
 }
 
@@ -325,7 +326,8 @@ export class AgentEngine {
                 await sopSession.executeOne('search_team_wiki', JSON.stringify({ query: sopQuery.slice(0, 40), limit: 3 }));
                 const cites = [...sopSession.citationsByUrl.values()].slice(0, 5);
                 const targetStr = input.targetUsers?.map((u) => (u.startsWith('U') ? `<@${u}>` : u)).join(' ') || '相關負責成員';
-                let body = `這題涉及團隊即時狀態、借用情況或審批，需要由本人協助確認（${targetStr}）:pray:\n> 判斷原因：${triage.reason || '屬於即時人工確認事項'}`;
+                const safeReason = sanitizeModelOutput(triage.reason) || '屬於即時人工確認事項';
+                let body = `這題涉及團隊即時狀態、借用情況或審批，需要由本人協助確認（${targetStr}）:pray:\n> 判斷原因：${safeReason}`;
                 if (cites.length) {
                     body += `\n\n先附上可能相關的團隊參考資料供參考：\n${cites.map((c) => `- <${c.url}|${c.title}>`).join('\n')}`;
                 }
@@ -337,7 +339,7 @@ export class AgentEngine {
                     citations: cites,
                     toolsUsed: sopSession.toolsUsed,
                     shouldAutoEscalate: true,
-                    escalationReason: triage.reason,
+                    escalationReason: safeReason,
                     triage,
                 };
             }
@@ -434,11 +436,13 @@ export class AgentEngine {
                         resp = out.data;
                         addUsage(out.usage);
                     } catch (retryErr) {
-                        const msg = `抱歉，查詢過程中 AI 模型暫時無回應（${(retryErr as Error).message}）。請點擊「擴大搜尋」重試或通知負責成員協助。`;
+                        console.error('mention-qa LLM OCR-fallback request failed:', retryErr);
+                        const msg = '抱歉，查詢過程中 AI 模型暫時無回應。請點擊「擴大搜尋」重試，或通知負責成員協助。';
                         return { tier: 'search', answerText: msg, summaryText: msg, detailsText: '', citations: [...session.citationsByUrl.values()], toolsUsed: session.toolsUsed, shouldAutoEscalate: false, escalationReason: '', triage, usage: usageTotals.calls ? usageTotals : undefined };
                     }
                 } else {
-                    const msg = `抱歉，查詢過程中 AI 模型暫時無回應（${(err as Error).message}）。請點擊「擴大搜尋」重試或通知負責成員協助。`;
+                    console.error('mention-qa LLM request failed:', err);
+                    const msg = '抱歉，查詢過程中 AI 模型暫時無回應。請點擊「擴大搜尋」重試，或通知負責成員協助。';
                     return { tier: 'search', answerText: msg, summaryText: msg, detailsText: '', citations: [...session.citationsByUrl.values()], toolsUsed: session.toolsUsed, shouldAutoEscalate: false, escalationReason: '', triage, usage: usageTotals.calls ? usageTotals : undefined };
                 }
             }
@@ -459,7 +463,7 @@ export class AgentEngine {
                 continue;
             }
 
-            finalText = (msg?.content ?? '').trim();
+            finalText = sanitizeModelOutput((msg?.content ?? '').trim());
             break;
         }
 
