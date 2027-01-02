@@ -11,6 +11,7 @@ import {
     markBlocksDetailsExpanded,
     markBlocksEscalated,
     normalizeForSlack,
+    stripDuplicateDetailsHint,
 } from './formatter';
 import { dayBoundsInTimeZone, formatUptime, msUntilNextDailySync } from './schedule';
 import { MentionQaStore } from './store';
@@ -677,6 +678,10 @@ export class MentionQaModule {
                     }
                     if (!txt) continue;
                     const isBot = Boolean(m.bot_id) || (Boolean(this.botUserId) && m.user === this.botUserId);
+                    if (isBot) {
+                        txt = stripDuplicateDetailsHint(txt);
+                        if (!txt) continue;
+                    }
                     history.push({ role: isBot ? 'assistant' : 'user', content: txt });
                 }
                 if (history.length > MAX_THREAD_CONTEXT) {

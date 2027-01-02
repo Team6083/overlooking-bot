@@ -192,4 +192,57 @@ describe('mention-qa formatter', () => {
         assert.match(JSON.stringify(escalated), /通知 <@U2>/);
         assert.ok(JSON.stringify(escalated).includes('mention_qa_deep_search'));
     });
+
+    it('strips inline duplicate details hint without trailing newlines', () => {
+        const out = stripDuplicateDetailsHint('噴嘴清通。 _（完整內容請點下方「:book: 查看詳細資訊」）_');
+        assert.equal(out, '噴嘴清通。');
+
+        const middle = stripDuplicateDetailsHint('步驟完成。 _（完整內容請點下方「📖 查看詳細資訊」）_ 需要真人請點按鈕。');
+        assert.equal(middle, '步驟完成。需要真人請點按鈕。');
+    });
+
+    it('expands squashed single-line headings, bullets, and numbered steps while preserving ranges, IDs, and decimals', () => {
+        const squashed =
+            '*結論：三個方法都不行。* 正確方案是*冷拔*，範圍是 *300°C* - *250°C*。 *重點：* - *300°C 燒 PLA 不可行*：官方疏通溫度是 *250°C*。 - *美工刀片不可伸入*：0.4mm 孔徑極薄。 - *WD-40 絕對禁止*：會冒煙起火。';
+        const formatted = markdownToSlackMrkdwn(squashed);
+        assert.equal(
+            formatted,
+            [
+                '*結論：三個方法都不行。* 正確方案是 *冷拔* ，範圍是 *300°C* - *250°C* 。',
+                '',
+                '*重點：*',
+                '• *300°C 燒 PLA 不可行：* 官方疏通溫度是 *250°C* 。',
+                '• *美工刀片不可伸入：* 0.4mm 孔徑極薄。',
+                '• *WD-40 絕對禁止：* 會冒煙起火。',
+            ].join('\n'),
+        );
+
+        const numbered = '*現在立刻做* 1. *關機*：拔除 0.4mm 周邊電源。 2. *通風*：保持距離。';
+        assert.equal(
+            markdownToSlackMrkdwn(numbered),
+            [
+                '*現在立刻做*',
+                '1. *關機：* 拔除 0.4mm 周邊電源。',
+                '2. *通風：* 保持距離。',
+            ].join('\n'),
+        );
+    });
+
+    it('splits conclusion and key points into separate section blocks and strips inline hints', () => {
+        const blocks = buildReplyBlocks({
+            answerText: '*結論：三個方法都不行。* *重點：* - *300°C*：會碳化。 - *WD-40*：會起火。 _（完整內容請點下方「:book: 查看詳細資訊」）_',
+            citations: [],
+            channelId: 'C1',
+            threadTs: '1.1',
+            hasDetails: true,
+        });
+        const sections = blocks.filter((b) => b.type === 'section');
+        assert.equal(sections.length, 2);
+        assert.equal(sections[0].type === 'section' && sections[0].text?.text, '*結論：三個方法都不行。*');
+        assert.equal(
+            sections[1].type === 'section' && sections[1].text?.text,
+            '*重點：*\n• *300°C：* 會碳化。\n• *WD-40：* 會起火。',
+        );
+        assert.ok(!JSON.stringify(sections).includes('完整內容請點下方'));
+    });
 });

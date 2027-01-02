@@ -128,6 +128,23 @@ export function markdownToSlackMrkdwn(text: string): string {
                 .replace(MD_HEADING_RE, (_m, heading: string) => `*${heading.replace(/^[*\s]+|[*\s]+$/g, '')}*`)
                 .replace(MD_BOLD_RE, '*$1*')
                 .replace(MD_DOUBLE_UNDER_RE, '*$1*')
+                .replace(
+                    /([^\n])[ \t]+(\*(?:重點(?:整理)?|結論(?:\s*[0-9一二三四五六七八九十]+)?|現在立刻做|注意事項|小提醒|延伸建議|參考連結)(?:[：:])?\*(?:[：:])?)/g,
+                    '$1\n\n$2',
+                )
+                .replace(
+                    /([。！？；）」>：]|[：:]\*)[ \t]+(?:[-•])[ \t]+(?=\*|[\u4e00-\u9fffA-Za-z0-9`「『（【<])/g,
+                    '$1\n• ',
+                )
+                .replace(
+                    /([。！？；）」>：]|\*)[ \t]+((?:[1-9]|1\d|20)\.[ \t]+)(?=\*|[\u4e00-\u9fff])/g,
+                    '$1\n$2',
+                )
+                .replace(/^([ \t]*)-[ \t]+/gm, '$1• ')
+                .replace(/\*([^\s*](?:[^*\n]*?[^\s*])?)\*[ \t]*：[ \t]*/g, (_m, inner: string) => {
+                    const trimmed = inner.replace(/：+$/, '');
+                    return `*${trimmed}：* `;
+                })
                 .replace(SLACK_BOLD_SPAN_RE, (match, _inner: string, offset: number, str: string) => {
                     const prev = offset > 0 ? str[offset - 1] : '';
                     const next = offset + match.length < str.length ? str[offset + match.length] : '';
@@ -135,6 +152,7 @@ export function markdownToSlackMrkdwn(text: string): string {
                     const padAfter = next && CJK_OR_FW_RE.test(next) ? ' ' : '';
                     return `${padBefore}${match}${padAfter}`;
                 })
+                .replace(/[ \t]+$/gm, '')
                 .replace(/\n{3,}/g, '\n\n');
         })
         .join('')
@@ -145,12 +163,13 @@ export function normalizeForSlack(text: string): string {
     return toTraditionalTw(markdownToSlackMrkdwn(text));
 }
 
-const DUPLICATE_DETAILS_HINT_RE = /^[ \t]*_?（完整內容請點下方「[^」]*查看詳細資訊」[^）]*）_?[ \t]*$/gm;
+const DUPLICATE_DETAILS_HINT_RE = /[ \t]*_?（完整內容請點下方「[^」]*查看詳細資訊」[^）]*）_?[ \t]*/g;
 
-/** Remove echoed "click 查看詳細資訊" footer lines so they don't duplicate the Block Kit context footer. */
+/** Remove echoed "click 查看詳細資訊" footer hints (standalone or inline) so they don't duplicate the Block Kit context footer. */
 export function stripDuplicateDetailsHint(text: string): string {
     return (text || '')
         .replace(DUPLICATE_DETAILS_HINT_RE, '')
+        .replace(/[ \t]+$/gm, '')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
 }
@@ -269,8 +288,12 @@ export function buildReplyBlocks(input: {
     escalatedNote?: string;
     hasDetails?: boolean;
 }): KnownBlock[] {
-    const normalized = normalizeForSlack(input.answerText);
-    const chunks = splitSlackSections(normalized, 2800);
+    const normalized = normalizeForSlack(stripDuplicateDetailsHint(input.answerText));
+    const logicalParts = normalized
+        .split(/\n{2,}(?=\*(?:重點|結論|現在立刻做|注意事項|小提醒))/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+    const chunks = logicalParts.flatMap((part) => splitSlackSections(part, 2800));
     const blocks: KnownBlock[] = chunks.slice(0, 40).map((chunk) => ({
         type: 'section',
         text: { type: 'mrkdwn', text: chunk },
